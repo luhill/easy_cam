@@ -2114,12 +2114,9 @@ function buildContourParallelLevels(
     if (boundaries.length === 0) break;
     levels.push(boundaries);
 
-    // Shrink step once remainders get small so cores in wide channels still erode.
-    const smallRemainder = boundaries.every(
-      (l) => Math.abs(signedLoopArea2D(l)) < stepover * stepover * 12
-    );
-    const erode =
-      i > 1 && smallRemainder ? Math.max(stepover * 0.5, 0.15) : stepover;
+    // Erode at half stepover so concentric rings overlap enough to clear wide
+    // channels / island corridors without a second zigzag hatch pass.
+    const erode = Math.max(stepover * 0.5, 0.12);
 
     const next = offsetRegionLoops2D(region.outers, region.holes, -erode, {
       maxSegmentLen: densify,
@@ -2131,10 +2128,11 @@ function buildContourParallelLevels(
       .map(orientLoopCw)
       .filter((l) => loopWorthCutting(l, minArea * 0.2, stepover));
     if (next.outers.length === 0) {
-      // Last-chance half-step erode when a full step collapsed everything but
-      // the current remainder is still wider than a tool engagement.
-      if (erode > stepover * 0.55) {
-        const half = offsetRegionLoops2D(region.outers, region.holes, -Math.max(stepover * 0.5, 0.15), {
+      // Last-chance smaller erode when a step collapsed everything but the
+      // current remainder is still wide enough to need another ring.
+      const halfStep = Math.max(stepover * 0.4, 0.12);
+      if (erode > halfStep + 1e-6) {
+        const half = offsetRegionLoops2D(region.outers, region.holes, -halfStep, {
           maxSegmentLen: densify,
         });
         half.outers = half.outers
@@ -2320,9 +2318,8 @@ function scanlinePocketSpans(
 }
 
 /**
- * Residual zigzag fill for pocket interiors contour rings left behind (wide
- * channels / uneven remainders). Prefers cut-depth feeds between connected
- * spans; safe-Z only when a link would leave the pocket.
+ * Zigzag hatch for island corridors contour rings can leave thin. Prefers
+ * cut-depth feeds between connected spans.
  */
 function appendResidualZigzagFill(
   points: ToolpathPoint[],
@@ -2355,8 +2352,6 @@ function appendResidualZigzagFill(
     minX -= stepover * 0.5;
     maxX += stepover * 0.5;
 
-    // Prefer the scan axis that matches the longer pocket dimension so channels
-    // get long continuous passes with fewer row-to-row links.
     const spanX = maxX - minX;
     const spanY = maxY - minY;
     const scanAlongY = spanY >= spanX;
@@ -2391,7 +2386,6 @@ function appendResidualZigzagFill(
         y += stepover;
       }
     } else {
-      // Scan vertical spans along X for wide-short pockets.
       let x = minX;
       while (x <= maxX + 1e-6) {
         const spans: Array<{ y0: number; y1: number }> = [];
@@ -2477,10 +2471,25 @@ function appendPocketApproach(
   ]);
 }
 
+/** True when job geometry lies inside parent (centroid, or most sample vertices). */
+function jobContainedInLoop(poly: LoopPoint[], parent: LoopPoint[]): boolean {
+  if (parent.length < 3 || poly.length < 1) return false;
+  const c = loopCentroid2D(poly);
+  if (pointInPolygon2D(c.x, c.y, parent)) return true;
+  let inside = 0;
+  const step = Math.max(1, Math.floor(poly.length / 8));
+  let samples = 0;
+  for (let i = 0; i < poly.length; i += step) {
+    samples++;
+    if (pointInPolygon2D(poly[i].x, poly[i].y, parent)) inside++;
+  }
+  return samples > 0 && inside / samples >= 0.6;
+}
+
 /**
  * Contour-parallel pocket fill: cut offset rings outside→inside.
- * Prefer cut-depth feed to the nearest point on the next ring (spiral-style);
- * safe-Z only when a link would leave the pocket / hit a keepout.
+ * Finish all concentric rings inside the nest just cleared before jumping to
+ * another zone. Feed at cut depth when the link stays in the pocket.
  */
 function appendContourParallelFill(
   points: ToolpathPoint[],
@@ -2496,10 +2505,38 @@ function appendContourParallelFill(
   let cursorX = points.length > 0 ? points[points.length - 1].x : 0;
   let cursorY = points.length > 0 ? points[points.length - 1].y : 0;
 
-  // Flatten to a single job queue in outside→inside order, but pick the nearest
-  // uncut ring at each step so spiral links stay short.
-  type Job = { poly: LoopPoint[]; level: number };
+  type Job = { poly: LoopPoint[]; level: number; rootId: number; closed: boolean };
   const jobs: Job[] = [];
+
+  // Level-0 outer rings (area-positive) define nest roots / separate arms.
+  // Hole/island rings are not roots — their PIP interior is the keepout.
+  const roots: LoopPoint[][] = [];
+  if (levels.length > 0) {
+    for (const raw of levels[0]) {
+      if (raw.length >= 3 && signedLoopArea2D(raw) > 0) roots.push(raw);
+    }
+    if (roots.length === 0) {
+      for (const raw of levels[0]) {
+        if (raw.length >= 3) roots.push(raw);
+      }
+    }
+  }
+
+  const assignRoot = (poly: LoopPoint[]): number => {
+    const c = loopCentroid2D(poly);
+    let best = 0;
+    let bestD = Infinity;
+    for (let r = 0; r < roots.length; r++) {
+      if (pointInPolygon2D(c.x, c.y, roots[r])) return r;
+      const d = nearestPointOnLoop2D(roots[r], c.x, c.y).dist;
+      if (d < bestD) {
+        bestD = d;
+        best = r;
+      }
+    }
+    return best;
+  };
+
   for (let li = 0; li < levels.length; li++) {
     for (const raw of levels[li]) {
       const oriented = climb
@@ -2511,30 +2548,44 @@ function appendContourParallelFill(
           : [...raw].reverse();
       const parts = splitLoopAvoidingKeepouts(oriented, pocketIslands);
       for (const part of parts) {
-        if (part.length >= 2) jobs.push({ poly: part.map((p) => ({ ...p })), level: li });
+        if (part.length < 2) continue;
+        const poly = part.map((p) => ({ ...p }));
+        const closed =
+          poly.length >= 3 &&
+          Math.hypot(poly[0].x - poly[poly.length - 1].x, poly[0].y - poly[poly.length - 1].y) <
+            0.05;
+        jobs.push({ poly, level: li, rootId: assignRoot(poly), closed });
       }
     }
   }
 
   const remaining = [...jobs];
+  /** Ring whose interior we must finish before leaving this zone. */
+  let activeNest: LoopPoint[] | null = null;
+  let activeRoot = -1;
+  let lastLevel = -1;
+
   while (remaining.length > 0) {
+    // Drop the active nest once nothing remains inside it.
+    if (activeNest) {
+      const stillInside = remaining.some((j) => jobContainedInLoop(j.poly, activeNest!));
+      if (!stillInside) activeNest = null;
+    }
+
     let bestIdx = 0;
     let bestScore = Infinity;
     for (let i = 0; i < remaining.length; i++) {
-      const poly = remaining[i].poly;
+      const job = remaining[i];
+      const poly = job.poly;
       const d0 = Math.hypot(poly[0].x - cursorX, poly[0].y - cursorY);
       const d1 = Math.hypot(
         poly[poly.length - 1].x - cursorX,
         poly[poly.length - 1].y - cursorY
       );
-      const closed =
-        poly.length >= 3 &&
-        Math.hypot(poly[0].x - poly[poly.length - 1].x, poly[0].y - poly[poly.length - 1].y) <
-          0.05;
       let targetX = poly[0].x;
       let targetY = poly[0].y;
       let dist = Math.min(d0, d1);
-      if (closed) {
+      if (job.closed) {
         const nearest = nearestPointOnLoop2D(poly, cursorX, cursorY);
         dist = nearest.dist;
         targetX = nearest.point.x;
@@ -2543,7 +2594,7 @@ function appendContourParallelFill(
         targetX = poly[poly.length - 1].x;
         targetY = poly[poly.length - 1].y;
       }
-      // Prefer feedable adjacent rings over distant ones that would force a lift.
+
       const canFeed = linkStaysInPocket(
         cursorX,
         cursorY,
@@ -2552,7 +2603,29 @@ function appendContourParallelFill(
         pocketOuter,
         pocketIslands
       );
-      const score = dist + remaining[i].level * 0.15 + (canFeed ? 0 : 40);
+
+      const inActiveNest = activeNest ? jobContainedInLoop(poly, activeNest) : false;
+      const sameRoot = activeRoot < 0 || job.rootId === activeRoot;
+
+      // Hard preference: finish concentric children inside the nest just cut
+      // before traveling to another zone / arm of the pocket.
+      let zonePenalty = 0;
+      if (activeNest && !inActiveNest) zonePenalty += 5000;
+      if (activeRoot >= 0 && !sameRoot && remaining.some((j) => j.rootId === activeRoot)) {
+        zonePenalty += 2000;
+      }
+
+      // Prefer the next inward level inside the nest; avoid skipping ahead.
+      const levelDelta =
+        lastLevel < 0 ? job.level : Math.abs(job.level - (lastLevel + (inActiveNest ? 1 : 0)));
+      const levelBias = inActiveNest
+        ? job.level < lastLevel
+          ? 80
+          : (job.level - lastLevel - 1) * 12
+        : job.level * 0.5;
+
+      const score =
+        zonePenalty + dist + levelBias + levelDelta * 3 + (canFeed ? 0 : 35);
       if (score < bestScore) {
         bestScore = score;
         bestIdx = i;
@@ -2561,11 +2634,8 @@ function appendContourParallelFill(
 
     const job = remaining.splice(bestIdx, 1)[0];
     let poly = job.poly;
-    const closed =
-      poly.length >= 3 &&
-      Math.hypot(poly[0].x - poly[poly.length - 1].x, poly[0].y - poly[poly.length - 1].y) < 0.05;
 
-    if (closed) {
+    if (job.closed) {
       poly = rotateLoopNearest(poly, cursorX, cursorY);
     } else if (
       Math.hypot(poly[poly.length - 1].x - cursorX, poly[poly.length - 1].y - cursorY) + 1e-6 <
@@ -2591,20 +2661,18 @@ function appendContourParallelFill(
       return false;
     }
 
-    // Spiral: for closed rings, cut almost full loop but stop short of closing so
-    // the next inward link can leave from the end without an extra trip to start.
-    // Still close when this is the innermost job or no nearby next ring.
     const cutPts: ToolpathPoint[] = [];
     for (let i = 1; i < poly.length; i++) {
       cutPts.push({ x: poly[i].x, y: poly[i].y, z, feedRate });
     }
-    const hasMore = remaining.length > 0;
-    if (closed && poly.length >= 3 && !hasMore) {
+
+    // Leave closed rings slightly open when more work remains inside this nest
+    // so the next inward link can feed out from the seam.
+    const moreInNest =
+      job.closed &&
+      remaining.some((j) => jobContainedInLoop(j.poly, poly));
+    if (job.closed && poly.length >= 3 && !moreInNest && remaining.length === 0) {
       cutPts.push({ x: poly[0].x, y: poly[0].y, z, feedRate });
-    } else if (closed && poly.length >= 3 && hasMore) {
-      // Leave a tiny open gap; link to next ring from near the start/end seam.
-      // Ensure we traversed the full perimeter once by stopping at the last vertex
-      // (already included); optional micro-close is skipped to allow feed-out.
     }
     if (cutPts.length > 0 && !appendPoints(points, cutPts)) return false;
 
@@ -2612,6 +2680,14 @@ function appendContourParallelFill(
     if (end) {
       cursorX = end.x;
       cursorY = end.y;
+    }
+
+    lastLevel = job.level;
+    activeRoot = job.rootId;
+    // Spiral into outer (area-positive) rings only. Hole/island rings are
+    // keepout boundaries — their PIP interior is the island, not the pocket.
+    if (job.closed && signedLoopArea2D(poly) > 0) {
+      activeNest = poly;
     }
   }
 
@@ -2679,16 +2755,20 @@ function generatePocketPath(
 
   // Tool-centerline region: inset outer wall; expand islands (bosses / voids).
   const densify = Math.max(stepover * 0.5, 0.5);
-  // Full inset (pre-boolean) for link containment across all pocket corridors.
-  const fullInset = offsetClosedLoop2D(orientLoopCcw(outer), -keepout, {
+  // All inset components (pre-boolean) — keep every corridor/leg, not only the largest.
+  const allInsets = offsetClosedLoops2DAll(orientLoopCcw(outer), -keepout, {
     maxSegmentLen: densify,
-  });
+  }).map(orientLoopCcw);
   const { region: roughRegion, keepouts: islands } = pocketToolRegion(
     outer,
     rawIslands,
     keepout,
     densify
   );
+  // Link containment: prefer the largest inset; short-link pad handles corridor bends.
+  const fullInset =
+    allInsets.slice().sort((a, b) => Math.abs(signedLoopArea2D(b)) - Math.abs(signedLoopArea2D(a)))[0] ??
+    [];
   const linkOuter = fullInset.length >= 3 ? fullInset : orientLoopCcw(outer);
   const levels = buildContourParallelLevels(outer, rawIslands, keepout, stepover);
   const entry =
@@ -2726,16 +2806,15 @@ function generatePocketPath(
       return points;
     }
 
-    // Residual hatch over the full tool-centerline region so wide / uneven
-    // channels are fully cleared even when contour rings leave a strip.
-    // Prefer cut-depth feeds between connected spans; safe-Z only when a link
-    // would leave the pocket or cross a keepout.
-    if (roughRegion.outers.length > 0) {
+    // Island corridors can leave thin uncleared bands between outer/hole rings.
+    // Hatch only when islands exist — open channels rely on denser contour rings
+    // alone so we do not add a second travel pattern.
+    if (islands.length > 0 && roughRegion.outers.length > 0) {
       appendResidualZigzagFill(
         points,
         roughRegion.outers,
         islands,
-        stepover,
+        Math.max(stepover * 0.65, 0.15),
         layerZ,
         cutFeed,
         safeZ,
