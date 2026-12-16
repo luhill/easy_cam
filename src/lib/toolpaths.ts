@@ -74,7 +74,6 @@ import {
 } from './trochoidalPath';
 import {
   createCutZContext,
-  cutLayersWorldZ,
   cutLayersWorldZForExtent,
   defaultOutlineCutExtent,
   finalCutWorldZ,
@@ -1982,6 +1981,26 @@ function classifyPocketLoops(loops: LoopPoint[][]): {
   return { outer: sorted[0], islands: sorted.slice(1) };
 }
 
+/** Pocket floor Z from the selected face boundary (median vertex Z). */
+function pocketFaceWorldZ(outer: LoopPoint[], fallbackZ: number): number {
+  if (outer.length === 0) return fallbackZ;
+  const zs = outer.map((p) => p.z).sort((a, b) => a - b);
+  return zs[Math.floor(zs.length / 2)];
+}
+
+/**
+ * Clear from stock top down to the selected pocket face (+ depth offset).
+ * Never continues below the face to the part bottom unless depth offset is negative.
+ */
+function pocketCutExtent(
+  ctx: CutZContext,
+  outer: LoopPoint[] | null
+): OutlineCutExtent {
+  const faceZ = outer ? pocketFaceWorldZ(outer, ctx.worldBottomZ) : ctx.worldBottomZ;
+  const topZ = Math.max(stockTopWorldZ(ctx), faceZ);
+  return outlineCutExtentFromLoopZ(topZ, faceZ);
+}
+
 /** First point inside the machinable pocket (outer inset, outside islands). */
 function findPocketEntryPoint(
   outer: LoopPoint[],
@@ -2244,11 +2263,18 @@ function generatePocketPath(
 
   const loops = geometry?.loops?.filter((l) => l.length >= 3) ?? [];
   const { outer, islands: rawIslands } = classifyPocketLoops(loops);
+  const cutExtent = pocketCutExtent(ctx, outer);
+  let layers = cutLayersWorldZForExtent(cutExtent, settings.depthOffset, settings.stepDown);
+  // Face-mill when the selected plane is at stock top (or flush): still cut once at the face.
+  if (layers.length === 0) {
+    const faceZ = finalCutWorldZForExtent(cutExtent, settings.depthOffset);
+    layers = [faceZ];
+  }
+
   if (!outer) {
     // Fallback: AABB zigzag when loops are missing.
     const { minX, maxX, minY, maxY } = getBounds(geometry);
     const stepover = settings.toolDiameter * (settings.stepover / 100);
-    const layers = cutLayersWorldZ(ctx, settings.depthOffset, settings.stepDown);
     const safeZ = safeHeightWorldZ(ctx, globals.safeHeight);
     const cutFeed = baseCutFeed(settings);
     const points: ToolpathPoint[] = [];
@@ -2278,7 +2304,6 @@ function generatePocketPath(
   const stepover = Math.max(settings.toolDiameter * (stepoverFrac / 100), 0.1);
   const stock = finishingStockAllowance(settings);
   const keepout = toolR + stock;
-  const layers = cutLayersWorldZ(ctx, settings.depthOffset, settings.stepDown);
   const safeZ = safeHeightWorldZ(ctx, globals.safeHeight);
   const cutFeed = settings.adaptiveMode ? adjustedCutFeed(settings) : baseCutFeed(settings);
   const finishFeed = adjustedCutFeed(settings);

@@ -154,6 +154,12 @@ function fieldHint(operation: Operation, key: NumericSettingKey): string | undef
       }
       return 'Maximum depth per peck before retracting to clear chips. Defaults to ~1× tool diameter.';
     }
+    if (operation.type === 'pocket') {
+      if (key === 'depthOffset') {
+        return 'Final cut is the selected pocket face. Positive depth offset stops short of that face; negative cuts below it.';
+      }
+      return 'Step down from stock top to the selected pocket face.';
+    }
   }
   if (key === 'chipClearHeight') {
     return 'Retract this far above the hole opening between pecks to clear chips. Set 0 to retract fully to safe height each peck.';
