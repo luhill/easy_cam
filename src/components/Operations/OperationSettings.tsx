@@ -20,6 +20,8 @@ type NumericSettingKey = Exclude<
   | 'adaptiveMode'
   | 'outlineEntryType'
   | 'chipClearBeforeFinal'
+  | 'outlineOnly'
+  | 'clearHoles'
 >;
 
 type FieldDef = {
@@ -194,6 +196,9 @@ function fieldHint(operation: Operation, key: NumericSettingKey): string | undef
   if (key === 'finishingStockPercent') {
     return 'Radial finish allowance left on walls during roughing before the final finish pass.';
   }
+  if (key === 'radialOffset' && operation.type === 'pocket') {
+    return 'Extra tool-center distance from walls (+ farther from the wall, − closer). Applied to outer and island outlines.';
+  }
   if (key === 'boreTaperAngleDeg' && operation.type === 'helix') {
     return 'Set to 0 to disable. At each pass bottom the tool spirals outward to full diameter using stepover.';
   }
@@ -301,7 +306,9 @@ export function OperationSettings({ operation }: OperationSettingsProps) {
   }
 
   const adaptiveMode = isAdaptiveOutlineOperation(operation);
-  const entryType = operation.settings.outlineEntryType ?? 'linear';
+  const entryType =
+    operation.settings.outlineEntryType ??
+    (operation.type === 'pocket' ? 'straight' : 'linear');
 
   const entryTypeLabel: Record<OperationDefaults['outlineEntryType'], string> = {
     linear: 'Linear',
@@ -345,18 +352,42 @@ export function OperationSettings({ operation }: OperationSettingsProps) {
       ) : operation.type === 'pocket' ? (
         <>
           <div className="settings-grid">
-            <SettingFields operation={operation} fields={[...BASE_FIELDS, ...POCKET_FIELDS]} />
+            <SettingFields
+              operation={operation}
+              fields={[
+                ...BASE_FIELDS.filter(
+                  (f) => !(operation.settings.outlineOnly && f.key === 'stepover')
+                ),
+                ...POCKET_FIELDS,
+              ]}
+            />
           </div>
           <div className="settings-checkboxes">
-            <label className="checkbox-row">
+            <label
+              className="checkbox-row"
+              title="Trace outer and island wall outlines only. Finishing / chip-clear still run when enabled."
+            >
               <input
                 type="checkbox"
-                checked={operation.settings.adaptiveMode}
+                checked={operation.settings.outlineOnly === true}
                 onChange={(e) =>
-                  updateOperationSettings(operation.id, { adaptiveMode: e.target.checked })
+                  updateOperationSettings(operation.id, { outlineOnly: e.target.checked })
                 }
               />
-              Adaptive pocket (tighter stepover / adjusted feed)
+              Outline only (no face clear)
+            </label>
+            <label
+              className="checkbox-row"
+              title="Mill over drilled openings in the floor (no walls rising into the pocket). Raised islands are still avoided. Re-select the pocket face if geometry was picked before this option existed."
+            >
+              <input
+                type="checkbox"
+                checked={operation.settings.clearHoles === true}
+                onChange={(e) =>
+                  updateOperationSettings(operation.id, { clearHoles: e.target.checked })
+                }
+              />
+              Clear over floor holes
             </label>
             <label className="checkbox-row">
               <input
@@ -379,6 +410,59 @@ export function OperationSettings({ operation }: OperationSettingsProps) {
               Final wall finishing pass
             </label>
           </div>
+
+          <div className="setting-row entry-type-row">
+            <label>Entry type</label>
+            <select
+              value={entryType}
+              onChange={(e) =>
+                updateOperationSettings(operation.id, {
+                  outlineEntryType: e.target.value as OperationDefaults['outlineEntryType'],
+                })
+              }
+            >
+              {(Object.keys(entryTypeLabel) as OperationDefaults['outlineEntryType'][]).map(
+                (value) => (
+                  <option key={value} value={value}>
+                    {entryTypeLabel[value]}
+                  </option>
+                )
+              )}
+            </select>
+          </div>
+
+          {entryType === 'linear' && (
+            <SettingsGroup title="Linear entry">
+              <SettingFields
+                operation={operation}
+                fields={[
+                  { key: 'zStartOffset', label: 'Z Start Offset', unit: 'mm', step: 0.1 },
+                  ...LINEAR_ENTRY_FIELDS,
+                ]}
+              />
+            </SettingsGroup>
+          )}
+
+          {entryType === 'helix' && (
+            <SettingsGroup title="Helix entry">
+              <SettingFields
+                operation={operation}
+                fields={[
+                  { key: 'zStartOffset', label: 'Z Start Offset', unit: 'mm', step: 0.1 },
+                  ...HELIX_ENTRY_FIELDS,
+                ]}
+              />
+            </SettingsGroup>
+          )}
+
+          {entryType === 'straight' && (
+            <SettingsGroup title="Straight entry">
+              <p className="settings-group-note">
+                Plunges vertically at the pocket entry for the first cut and between each layer.
+              </p>
+            </SettingsGroup>
+          )}
+
           {operation.settings.finishingPass && (
             <SettingsGroup title="Finishing pass">
               <SettingFields operation={operation} fields={FINISHING_FIELDS} />
@@ -539,7 +623,7 @@ export function OperationSettings({ operation }: OperationSettingsProps) {
         <div className="operation-settings-footer">
           <HintTooltip
             placement="top"
-            text="Select a top face. Standard mode uses zigzag clearing; adaptive uses concentric offsets. Enable finishing for a final wall pass."
+            text="Select a top face for concentric clearing. Outline only skips the face clear; clear over floor holes mills through drilled openings while still avoiding raised islands. Enable finishing for a final wall pass."
           />
         </div>
       )}

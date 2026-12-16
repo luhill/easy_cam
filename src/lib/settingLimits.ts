@@ -13,6 +13,8 @@ type ClampedSettingKey = Exclude<
   | 'adaptiveMode'
   | 'outlineEntryType'
   | 'chipClearBeforeFinal'
+  | 'outlineOnly'
+  | 'clearHoles'
 >;
 
 export const SETTING_LIMITS: Record<ClampedSettingKey, NumericLimit> = {
@@ -96,6 +98,8 @@ export function clampOperationSettings(
   merged.adaptiveMode = !!merged.adaptiveMode;
   merged.finishingPass = !!merged.finishingPass;
   merged.chipClearBeforeFinal = merged.chipClearBeforeFinal !== false;
+  merged.outlineOnly = !!merged.outlineOnly;
+  merged.clearHoles = !!merged.clearHoles;
   merged.climbMilling = merged.climbMilling !== false;
   const entryType = merged.outlineEntryType;
   merged.outlineEntryType =

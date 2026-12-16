@@ -1026,6 +1026,60 @@ export class MeshIndex {
   }
 
   /**
+   * Among pocket-floor inner loops, return those that are openings with no vertical
+   * wall rising into the pocket cut volume (drilled / through holes). Raised islands
+   * whose walls extend above the floor are excluded.
+   */
+  classifyPocketFloorHoles(innerLoops: LoopPoint[][], floorZ: number): LoopPoint[][] {
+    if (innerLoops.length === 0) return [];
+    const rise = Math.max(0.75, (this.bounds.maxZ - this.bounds.minZ) * 0.015);
+    const nearDist = Math.max(1.15, (this.bounds.maxX - this.bounds.minX) * 0.012);
+    const floorHoles: LoopPoint[][] = [];
+    for (const loop of innerLoops) {
+      if (loop.length < 3) continue;
+      if (this.loopHasWallsRisingAbove(loop, floorZ, rise, nearDist)) continue;
+      floorHoles.push(loop);
+    }
+    return floorHoles;
+  }
+
+  /** True when a vertical wall along/inside this floor opening rises into the pocket. */
+  private loopHasWallsRisingAbove(
+    loop: LoopPoint[],
+    floorZ: number,
+    riseMm: number,
+    nearDist: number
+  ): boolean {
+    const loopC = loopCentroid(loop);
+    for (const hole of this.holes) {
+      if (hole.loop.length < 3) continue;
+      const sameLoop =
+        hole.loop === loop ||
+        (Math.hypot(hole.center.x - loopC.x, hole.center.y - loopC.y) < 0.85 &&
+          Math.abs(hole.radius - Math.sqrt(Math.abs(loopArea2D(loop)) / Math.PI)) <
+            Math.max(hole.radius * 0.25, 0.75));
+      if (!sameLoop) continue;
+      if (hole.wallFaceIndices.length > 0) {
+        const { topZ } = this.zExtentForFaces(hole.wallFaceIndices);
+        return topZ > floorZ + riseMm;
+      }
+      return hole.topZ > floorZ + riseMm;
+    }
+
+    for (let fi = 0; fi < this.faceCount; fi++) {
+      if (!this.isVerticalFace(fi)) continue;
+      const { topZ } = this.zExtentForFaces([fi]);
+      if (!(topZ > floorZ + riseMm)) continue;
+      const c = this.faceCentroid(fi);
+      const edgeDist = distanceToLoop2D(c.x, c.y, loop);
+      if (edgeDist <= nearDist) return true;
+      // Boss walls often sit just inside the floor opening.
+      if (pointInPolygon2D(c.x, c.y, loop) && edgeDist <= nearDist * 4) return true;
+    }
+    return false;
+  }
+
+  /**
    * Sparse XYZ samples from selected faces for contour Z-following.
    * Caps count so toolpath regen stays cheap on dense meshes.
    */
@@ -1129,6 +1183,24 @@ export class MeshIndex {
   getFaceVertexIndices(faceIndex: number): number[] {
     return [...getTriangleVertexIndices(this.geometry, faceIndex)];
   }
+}
+
+/**
+ * Classify pocket inner loops as floor openings (for clearHoles). Returns undefined
+ * when there are no such openings.
+ */
+export function pocketFloorHoleLoopsFromGeometry(
+  meshIndex: MeshIndex,
+  loops: LoopPoint[][] | undefined
+): LoopPoint[][] | undefined {
+  if (!loops || loops.length < 2) return undefined;
+  const sorted = [...loops]
+    .filter((l) => l.length >= 3)
+    .sort((a, b) => Math.abs(loopArea2D(b)) - Math.abs(loopArea2D(a)));
+  if (sorted.length < 2) return undefined;
+  const floorZ = loopMeanZ(sorted[0]);
+  const holes = meshIndex.classifyPocketFloorHoles(sorted.slice(1), floorZ);
+  return holes.length > 0 ? holes : undefined;
 }
 
 const meshIndexCache = new WeakMap<THREE.BufferGeometry, MeshIndex>();

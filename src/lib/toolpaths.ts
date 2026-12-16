@@ -1982,6 +1982,35 @@ function classifyPocketLoops(loops: LoopPoint[][]): {
   return { outer: sorted[0], islands: sorted.slice(1) };
 }
 
+/** Match an island loop to a classified floor-hole loop (centroid + area). */
+function matchesFloorHoleLoop(loop: LoopPoint[], floorHoles: LoopPoint[][]): boolean {
+  if (floorHoles.length === 0 || loop.length < 3) return false;
+  const c = loopCentroid2D(loop);
+  const area = Math.abs(signedLoopArea2D(loop));
+  for (const hole of floorHoles) {
+    if (hole.length < 3) continue;
+    const hc = loopCentroid2D(hole);
+    if (Math.hypot(c.x - hc.x, c.y - hc.y) > 1.25) continue;
+    const holeArea = Math.abs(signedLoopArea2D(hole));
+    const areaTol = Math.max(holeArea, area, 1) * 0.35;
+    if (Math.abs(area - holeArea) <= areaTol) return true;
+  }
+  return false;
+}
+
+/**
+ * Islands that must remain keepouts. When clearHoles is on, drop floor openings
+ * (drilled holes with no walls rising into the pocket) so clearing covers them.
+ */
+function pocketKeepoutIslands(
+  islands: LoopPoint[][],
+  floorHoleLoops: LoopPoint[][] | undefined,
+  clearHoles: boolean
+): LoopPoint[][] {
+  if (!clearHoles || !floorHoleLoops || floorHoleLoops.length === 0) return islands;
+  return islands.filter((isl) => !matchesFloorHoleLoop(isl, floorHoleLoops));
+}
+
 /** Pocket floor Z from the selected face boundary (median vertex Z). */
 function pocketFaceWorldZ(outer: LoopPoint[], fallbackZ: number): number {
   if (outer.length === 0) return fallbackZ;
@@ -2211,59 +2240,6 @@ function distToPolygonBoundary2D(x: number, y: number, loop: LoopPoint[]): numbe
 }
 
 /**
- * Only split a contour when an edge chords *deep* through an island keepout.
- * Do not split for outer-boundary PIP noise — that created perimeter comb lifts.
- *
- * Clipper contours are closed polygons stored without a repeated first vertex,
- * so callers must use the returned `closed` flag — not first≈last distance.
- */
-function splitLoopAvoidingKeepouts(
-  loop: LoopPoint[],
-  keepouts: LoopPoint[][]
-): { parts: LoopPoint[][]; closed: boolean } {
-  if (loop.length < 3) return { parts: [], closed: false };
-  if (keepouts.length === 0) return { parts: [loop], closed: true };
-
-  const edgeChordsKeepout = (a: LoopPoint, b: LoopPoint): boolean => {
-    const len = Math.hypot(b.x - a.x, b.y - a.y);
-    // Short densified edges on a keepout ring are fine; only long chords are dangerous.
-    if (len < 1.25) return false;
-    const n = Math.max(4, Math.ceil(len / 0.5));
-    for (let i = 1; i < n; i++) {
-      const t = i / n;
-      const x = a.x + (b.x - a.x) * t;
-      const y = a.y + (b.y - a.y) * t;
-      for (const k of keepouts) {
-        if (pointInPolygon2D(x, y, k) && distToPolygonBoundary2D(x, y, k) > 0.5) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-
-  const parts: LoopPoint[][] = [];
-  let current: LoopPoint[] = [];
-  let broke = false;
-  for (let i = 0; i < loop.length; i++) {
-    const a = loop[i];
-    const b = loop[(i + 1) % loop.length];
-    if (current.length === 0) current.push({ ...a });
-    if (!edgeChordsKeepout(a, b)) {
-      current.push({ ...b });
-    } else {
-      broke = true;
-      if (current.length >= 2) parts.push(current);
-      current = [];
-    }
-  }
-  if (current.length >= 2) parts.push(current);
-
-  if (!broke) return { parts: [loop], closed: true };
-  return { parts: parts.filter((p) => p.length >= 2), closed: false };
-}
-
-/**
  * Approach the next cut start. Feed at cut depth only for short adjacent-ring
  * links that stay in the pocket; otherwise clearance-Z jog (safe + rapid XY +
  * plunge) between non-adjacent loops.
@@ -2324,11 +2300,19 @@ function jobContainedInLoop(poly: LoopPoint[], parent: LoopPoint[]): boolean {
   return samples > 0 && inside / samples >= 0.6;
 }
 
+type PocketEntryContext = {
+  entryType: Operation['settings']['outlineEntryType'];
+  settings: Operation['settings'];
+  globals: ToolpathGlobalOptions;
+  stockTopZ: number;
+  approachZ: number;
+};
+
 /**
  * Contour-parallel pocket fill: cut offset rings outside→inside.
  * Finish all concentric rings inside the nest just cleared before jumping to
  * another zone. Feed at cut depth only between adjacent rings (~stepover);
- * non-adjacent links use clearance-Z jogs.
+ * non-adjacent links use clearance-Z jogs (or helix/linear entry when configured).
  */
 function appendContourParallelFill(
   points: ToolpathPoint[],
@@ -2340,12 +2324,14 @@ function appendContourParallelFill(
   pocketOuter: LoopPoint[],
   pocketIslands: LoopPoint[][],
   plungeRate: number,
-  stepover = 2.5
+  stepover = 2.5,
+  entryCtx?: PocketEntryContext
 ): boolean {
   let cursorX = points.length > 0 ? points[points.length - 1].x : 0;
   let cursorY = points.length > 0 ? points[points.length - 1].y : 0;
   // Adjacent ring spacing is ~stepover; allow a little slack for bend chords.
   const maxFeedLinkLen = Math.max(stepover * 1.35, 1.25);
+  const ringEntryType = entryCtx?.entryType ?? 'straight';
 
   type Job = { poly: LoopPoint[]; level: number; rootId: number; closed: boolean };
   const jobs: Job[] = [];
@@ -2381,21 +2367,12 @@ function appendContourParallelFill(
 
   for (let li = 0; li < levels.length; li++) {
     for (const raw of levels[li]) {
-      const oriented = climb
-        ? signedLoopArea2D(raw) >= 0
-          ? [...raw].reverse()
-          : raw
-        : signedLoopArea2D(raw) >= 0
-          ? raw
-          : [...raw].reverse();
-      const { parts, closed } = splitLoopAvoidingKeepouts(oriented, pocketIslands);
-      for (const part of parts) {
-        if (part.length < 2) continue;
-        // Closed Clipper rings need ≥3 verts; open keepout-split runs need ≥2.
-        if (closed && part.length < 3) continue;
-        const poly = part.map((p) => ({ ...p }));
-        jobs.push({ poly, level: li, rootId: assignRoot(poly), closed });
-      }
+      if (raw.length < 3) continue;
+      // Contour rings already come from the boolean pocket region — do not
+      // split them against island keepouts. That false-split keepout boundary
+      // edges (midpoints PIP-inside) into open scraps with gaps.
+      const poly = orientPocketRingForMilling(raw, climb, li);
+      jobs.push({ poly, level: li, rootId: assignRoot(poly), closed: true });
     }
   }
 
@@ -2483,7 +2460,62 @@ function appendContourParallelFill(
     }
 
     const start = poly[0];
-    if (
+    const lastBefore = lastPathPoint(points);
+    const approachDist =
+      lastBefore != null ? Math.hypot(lastBefore.x - start.x, lastBefore.y - start.y) : Infinity;
+    const atCutZ = lastBefore != null && Math.abs(lastBefore.z - z) < 1e-4;
+    const canFeedToStart =
+      atCutZ &&
+      approachDist <= maxFeedLinkLen + 1e-6 &&
+      lastBefore != null &&
+      linkStaysInPocket(
+        lastBefore.x,
+        lastBefore.y,
+        start.x,
+        start.y,
+        pocketOuter,
+        pocketIslands
+      );
+
+    if (canFeedToStart) {
+      if (
+        approachDist > 0.05 &&
+        !appendPoints(points, [{ x: start.x, y: start.y, z, feedRate }])
+      ) {
+        return false;
+      }
+    } else if (
+      entryCtx &&
+      (ringEntryType === 'linear' || ringEntryType === 'helix') &&
+      poly.length >= 3
+    ) {
+      // Same entry style as the layer start — ramp/helix from approachZ, not a vertical plunge.
+      if (
+        !appendPocketLayerEntry(
+          points,
+          ringEntryType,
+          poly,
+          start,
+          entryCtx.approachZ,
+          z,
+          entryCtx.settings,
+          entryCtx.globals,
+          entryCtx.stockTopZ,
+          pocketOuter,
+          pocketIslands,
+          safeZ,
+          entryCtx.approachZ,
+          job.level
+        )
+      ) {
+        return false;
+      }
+      // Ramp/helix lead may finish away from the original seam — resume from there.
+      const afterEntry = lastPathPoint(points);
+      if (job.closed && afterEntry) {
+        poly = rotateLoopNearest(poly, afterEntry.x, afterEntry.y);
+      }
+    } else if (
       !appendPocketApproach(
         points,
         start.x,
@@ -2501,17 +2533,27 @@ function appendContourParallelFill(
     }
 
     const cutPts: ToolpathPoint[] = [];
+    const cutStart = lastPathPoint(points);
+    const ringStart = poly[0];
+    if (
+      cutStart &&
+      Math.hypot(cutStart.x - ringStart.x, cutStart.y - ringStart.y) > 0.05
+    ) {
+      cutPts.push({ x: ringStart.x, y: ringStart.y, z, feedRate });
+    }
     for (let i = 1; i < poly.length; i++) {
       cutPts.push({ x: poly[i].x, y: poly[i].y, z, feedRate });
     }
 
-    // Leave closed rings slightly open when more work remains inside this nest
-    // so the next inward link can feed out from the seam. Otherwise close the
-    // loop so rings read as true concentric paths (not open shreds).
-    const moreInNest =
-      job.closed && remaining.some((j) => jobContainedInLoop(j.poly, poly));
-    if (job.closed && poly.length >= 3 && !moreInNest) {
-      cutPts.push({ x: poly[0].x, y: poly[0].y, z, feedRate });
+    // Always close Clipper rings (first vertex is not repeated). Leaving a
+    // seam open for nest linking produced visible gaps on outline-only and
+    // any outer ring that still had children inside.
+    if (job.closed && poly.length >= 3) {
+      const last = poly[poly.length - 1];
+      const startPt = poly[0];
+      if (Math.hypot(last.x - startPt.x, last.y - startPt.y) > 1e-4) {
+        cutPts.push({ x: startPt.x, y: startPt.y, z, feedRate });
+      }
     }
     if (cutPts.length > 0 && !appendPoints(points, cutPts)) return false;
 
@@ -2533,6 +2575,461 @@ function appendContourParallelFill(
   return true;
 }
 
+/** Largest area-positive ring from the outermost pocket level — wall entry guide. */
+function pocketEntryContour(levels: LoopPoint[][][]): LoopPoint[] | null {
+  if (levels.length === 0 || levels[0].length === 0) return null;
+  const outers = levels[0].filter((l) => l.length >= 3 && signedLoopArea2D(l) > 0);
+  const pool = outers.length > 0 ? outers : levels[0].filter((l) => l.length >= 3);
+  if (pool.length === 0) return null;
+  return pool
+    .slice()
+    .sort((a, b) => Math.abs(signedLoopArea2D(b)) - Math.abs(signedLoopArea2D(a)))[0];
+}
+
+/**
+ * Only the outermost wall loops are internal cuts (tool inside a cavity).
+ * Island keepouts and nested inward clear rings circle remaining stock like
+ * external island cuts — climb should roll CW around them (CW spindle).
+ */
+function isPocketInternalCut(raw: LoopPoint[], level: number): boolean {
+  return level === 0 && signedLoopArea2D(raw) >= 0;
+}
+
+/**
+ * Orient a pocket ring for climb / conventional with a CW spindle (viewed from above).
+ * Internal cuts (outer walls) → climb CCW; external-like cuts (islands + nested
+ * inward loops) → climb CW. Conventional is the opposite.
+ */
+function orientPocketRingForMilling(
+  raw: LoopPoint[],
+  climb: boolean,
+  level = 0
+): LoopPoint[] {
+  const isInternalCut = isPocketInternalCut(raw, level);
+  const wantCcw = climb ? isInternalCut : !isInternalCut;
+  const isCcw = signedLoopArea2D(raw) >= 0;
+  const loop = wantCcw === isCcw ? raw : [...raw].reverse();
+  return loop.map((p) => ({ ...p }));
+}
+
+type PocketHelixBore = { center: { x: number; y: number }; helixR: number };
+
+/** Clearance from pocket walls/islands at a tool-center point; -1 if outside. */
+function pocketHelixClearance(
+  x: number,
+  y: number,
+  linkOuter: LoopPoint[],
+  islands: LoopPoint[][]
+): number {
+  if (!pointInPolygon2D(x, y, linkOuter)) return -1;
+  let clear = distToPolygonBoundary2D(x, y, linkOuter);
+  for (const isl of islands) {
+    if (isl.length < 3) continue;
+    if (pointInPolygon2D(x, y, isl)) return -1;
+    clear = Math.min(clear, distToPolygonBoundary2D(x, y, isl));
+  }
+  return clear;
+}
+
+/**
+ * Unit normal at `join` on `contour` that points into the machinable pocket.
+ * Falls back to centroid direction when the contour tangent is unusable.
+ */
+function pocketInwardNormalAtJoin(
+  contour: LoopPoint[],
+  join: { x: number; y: number },
+  linkOuter: LoopPoint[],
+  islands: LoopPoint[][]
+): { x: number; y: number } {
+  const nearest = nearestPointOnLoop2D(contour, join.x, join.y);
+  const i0 = nearest.index;
+  const prev = contour[(i0 - 1 + contour.length) % contour.length];
+  const next = contour[(i0 + 1) % contour.length];
+  const tx = next.x - prev.x;
+  const ty = next.y - prev.y;
+  const tLen = Math.hypot(tx, ty) || 1;
+  const nx0 = -ty / tLen;
+  const ny0 = tx / tLen;
+  const probe = 0.75;
+  const a = { x: join.x + nx0 * probe, y: join.y + ny0 * probe };
+  const b = { x: join.x - nx0 * probe, y: join.y - ny0 * probe };
+  const aOk = pointInPocketRegion(a.x, a.y, linkOuter, islands);
+  const bOk = pointInPocketRegion(b.x, b.y, linkOuter, islands);
+  if (aOk && !bOk) return { x: nx0, y: ny0 };
+  if (bOk && !aOk) return { x: -nx0, y: -ny0 };
+  if (aOk && bOk) {
+    // Both sides look free (thin keepout ring) — pick the one deeper into the pocket.
+    const ca = pocketHelixClearance(a.x, a.y, linkOuter, islands);
+    const cb = pocketHelixClearance(b.x, b.y, linkOuter, islands);
+    return ca >= cb ? { x: nx0, y: ny0 } : { x: -nx0, y: -ny0 };
+  }
+  const c = loopCentroid2D(linkOuter);
+  const dx = c.x - join.x;
+  const dy = c.y - join.y;
+  const len = Math.hypot(dx, dy) || 1;
+  return { x: dx / len, y: dy / len };
+}
+
+/**
+ * Helix bore center just inside the pocket from the contour join.
+ * Stays close to the loop start so the lead-in is a short wall-local move,
+ * not a floor-crossing spline.
+ */
+function findPocketHelixBoreCenter(
+  linkOuter: LoopPoint[],
+  islands: LoopPoint[][],
+  joinPoint: { x: number; y: number },
+  preferredHelixR: number,
+  entryContour?: LoopPoint[]
+): PocketHelixBore | null {
+  const minR = Math.max(preferredHelixR * 0.25, 0.3);
+  const contour =
+    entryContour && entryContour.length >= 3 ? entryContour : linkOuter;
+  const primary = pocketInwardNormalAtJoin(contour, joinPoint, linkOuter, islands);
+  // Try both normals — winding/orient can flip which side looks "inward".
+  const normals = [primary, { x: -primary.x, y: -primary.y }];
+  const nearest = nearestPointOnLoop2D(contour, joinPoint.x, joinPoint.y);
+  const i0 = nearest.index;
+  const prev = contour[(i0 - 1 + contour.length) % contour.length];
+  const next = contour[(i0 + 1) % contour.length];
+  const tx = next.x - prev.x;
+  const ty = next.y - prev.y;
+  const tLen = Math.hypot(tx, ty) || 1;
+  const tangent = { x: tx / tLen, y: ty / tLen };
+
+  const radii = [
+    preferredHelixR,
+    preferredHelixR * 0.85,
+    preferredHelixR * 0.65,
+    preferredHelixR * 0.5,
+    preferredHelixR * 0.35,
+    minR,
+  ];
+  // Stand-off from the wall = helix radius + small gap.
+  const standoffs = [1.0, 1.15, 1.35, 1.6, 2.0, 2.6, 3.4];
+  const lateral = [0, 0.35, -0.35, 0.75, -0.75];
+
+  let best: PocketHelixBore | null = null;
+  let bestScore = -Infinity;
+  for (const inward of normals) {
+    for (const helixR of radii) {
+      for (const k of standoffs) {
+        for (const lat of lateral) {
+          const dist = helixR * k;
+          const p = {
+            x: joinPoint.x + inward.x * dist + tangent.x * helixR * lat,
+            y: joinPoint.y + inward.y * dist + tangent.y * helixR * lat,
+          };
+          if (!pointInPocketRegion(p.x, p.y, linkOuter, islands)) continue;
+          const clear = pocketHelixClearance(p.x, p.y, linkOuter, islands);
+          // Fit the bore disc; allow slight encroachment on the join wall.
+          if (clear < helixR * 0.85) continue;
+          const facing = {
+            x: p.x + ((joinPoint.x - p.x) / (Math.hypot(joinPoint.x - p.x, joinPoint.y - p.y) || 1)) * helixR,
+            y: p.y + ((joinPoint.y - p.y) / (Math.hypot(joinPoint.x - p.x, joinPoint.y - p.y) || 1)) * helixR,
+          };
+          // Lead from join-facing circumference to join must stay in-pocket.
+          const leadLen = Math.hypot(facing.x - joinPoint.x, facing.y - joinPoint.y);
+          const leadOk =
+            leadLen < 0.05 ||
+            linkStaysInPocket(facing.x, facing.y, joinPoint.x, joinPoint.y, linkOuter, islands) ||
+            (leadLen <= helixR * 2.5 &&
+              pointInPocketRegion(facing.x, facing.y, linkOuter, islands));
+          if (!leadOk) continue;
+
+          const distJoin = Math.hypot(p.x - joinPoint.x, p.y - joinPoint.y);
+          const score =
+            (helixR / preferredHelixR) * 100 - distJoin * 35 - Math.abs(k - 1.15) * 2 - Math.abs(lat) * 3;
+          if (score > bestScore) {
+            bestScore = score;
+            best = { center: p, helixR };
+          }
+        }
+      }
+    }
+  }
+  return best;
+}
+
+/** True when every sample of a polyline stays in the machinable pocket. */
+function polylineStaysInPocket(
+  pts: { x: number; y: number }[],
+  linkOuter: LoopPoint[],
+  islands: LoopPoint[][]
+): boolean {
+  if (pts.length === 0) return false;
+  for (let i = 0; i < pts.length; i++) {
+    if (!pointInPocketRegion(pts[i].x, pts[i].y, linkOuter, islands)) return false;
+    if (i > 0 && !linkStaysInPocket(pts[i - 1].x, pts[i - 1].y, pts[i].x, pts[i].y, linkOuter, islands)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * Short lead from the helix circumference (join-facing) to the contour start.
+ * Rejects any path that crosses islands / leaves the pocket.
+ */
+function buildPocketHelixLeadIn(
+  bore: PocketHelixBore,
+  helixEnd: { x: number; y: number },
+  join: { x: number; y: number },
+  traverseTangent: { x: number; y: number },
+  linkOuter: LoopPoint[],
+  islands: LoopPoint[][],
+  sampleSpacing: number,
+  layerZ: number,
+  feedRate: number
+): ToolpathPoint[] | null {
+  const joinAngle = Math.atan2(join.y - bore.center.y, join.x - bore.center.x);
+  const facing = {
+    x: bore.center.x + Math.cos(joinAngle) * bore.helixR,
+    y: bore.center.y + Math.sin(joinAngle) * bore.helixR,
+  };
+
+  const pts: ToolpathPoint[] = [];
+  const pushIfNew = (x: number, y: number) => {
+    const last = pts[pts.length - 1] ?? helixEnd;
+    if (Math.hypot(x - last.x, y - last.y) > sampleSpacing * 0.25) {
+      pts.push({ x, y, z: layerZ, feedRate });
+    }
+  };
+
+  // Circumference arc at cut depth toward the join-facing point (stays on bore).
+  const endAngle = Math.atan2(helixEnd.y - bore.center.y, helixEnd.x - bore.center.x);
+  let dAng = joinAngle - endAngle;
+  while (dAng > Math.PI) dAng -= Math.PI * 2;
+  while (dAng < -Math.PI) dAng += Math.PI * 2;
+  const arcSteps = Math.max(1, Math.ceil((Math.abs(dAng) * bore.helixR) / Math.max(sampleSpacing, 0.2)));
+  for (let i = 1; i <= arcSteps; i++) {
+    const a = endAngle + (dAng * i) / arcSteps;
+    pushIfNew(
+      bore.center.x + Math.cos(a) * bore.helixR,
+      bore.center.y + Math.sin(a) * bore.helixR
+    );
+  }
+  pushIfNew(facing.x, facing.y);
+
+  // Prefer a short straight radial to the wall when it stays in-pocket.
+  if (linkStaysInPocket(facing.x, facing.y, join.x, join.y, linkOuter, islands)) {
+    pushIfNew(join.x, join.y);
+    return polylineStaysInPocket(pts, linkOuter, islands) ? pts : null;
+  }
+
+  // Tight Hermite only if every sample stays in the pocket.
+  const spline = buildOutlineSplineEntryGuide(
+    facing,
+    join,
+    traverseTangent,
+    sampleSpacing,
+    layerZ
+  );
+  if (
+    spline.length >= 2 &&
+    polylineStaysInPocket(spline, linkOuter, islands)
+  ) {
+    for (const p of spline) pushIfNew(p.x, p.y);
+    return pts.length > 0 ? pts : null;
+  }
+
+  return null;
+}
+
+/**
+ * Descend into a pocket layer like outline: straight plunge, linear contour ramp,
+ * or interior helix bore. When the tool is not already at the entry, ramps/helices
+ * start at `approachZ` (never a full-depth vertical plunge to a prior layer).
+ */
+function appendPocketLayerEntry(
+  points: ToolpathPoint[],
+  entryType: Operation['settings']['outlineEntryType'],
+  entryContour: LoopPoint[],
+  entryStart: { x: number; y: number },
+  fromZ: number,
+  layerZ: number,
+  settings: Operation['settings'],
+  globals: ToolpathGlobalOptions,
+  stockTopZ: number,
+  linkOuter: LoopPoint[],
+  islands: LoopPoint[][],
+  safeZ: number,
+  approachZ: number,
+  ringLevel = 0
+): boolean {
+  const plunge = settings.plungeRate;
+  const sampleSpacing = pathSampleSpacing(globals.resolution);
+  const climb = settings.climbMilling !== false;
+  // Contour is oriented for milling; always traverse it forward.
+  const contour =
+    entryContour.length >= 3
+      ? orientPocketRingForMilling(entryContour, climb, ringLevel)
+      : entryContour;
+  const climbForward = true;
+
+  const ensureAt = (x: number, y: number, z: number): boolean => {
+    const last = lastPathPoint(points);
+    if (
+      last &&
+      Math.hypot(last.x - x, last.y - y) < 0.05 &&
+      Math.abs(last.z - z) < 1e-4
+    ) {
+      return true;
+    }
+    return appendPocketApproach(
+      points,
+      x,
+      y,
+      z,
+      settings.feedRate,
+      plunge,
+      safeZ,
+      linkOuter,
+      islands,
+      Math.max(stepoverMmHint(settings), 1.25)
+    );
+  };
+
+  /** Use prior-layer Z only when already parked on the entry; else approach above stock. */
+  const rampStartZ = (entryX: number, entryY: number): number => {
+    const last = lastPathPoint(points);
+    if (
+      last &&
+      Math.hypot(last.x - entryX, last.y - entryY) < 0.75 &&
+      Math.abs(last.z - fromZ) < 0.2
+    ) {
+      return fromZ;
+    }
+    return approachZ;
+  };
+
+  const resolvedType = entryType ?? 'straight';
+
+  if (resolvedType === 'linear' && contour.length >= 3) {
+    const startZ = rampStartZ(entryStart.x, entryStart.y);
+    if (!ensureAt(entryStart.x, entryStart.y, startZ)) return false;
+    const ramp = generateContourLinearRamp(
+      contour,
+      entryStart,
+      startZ,
+      layerZ,
+      outlineRampLengthMm(settings),
+      settings.rampAngleDeg,
+      plunge,
+      sampleSpacing,
+      climbForward
+    );
+    return appendPoints(points, ramp.points);
+  }
+
+  if (resolvedType === 'helix' && contour.length >= 3) {
+    const preferredR = resolveHelixRadius(settings);
+    const bore = findPocketHelixBoreCenter(
+      linkOuter,
+      islands,
+      entryStart,
+      preferredR,
+      contour
+    );
+
+    const fallBackLinear = (): boolean => {
+      const startZ = rampStartZ(entryStart.x, entryStart.y);
+      if (!ensureAt(entryStart.x, entryStart.y, startZ)) return false;
+      const ramp = generateContourLinearRamp(
+        contour,
+        entryStart,
+        startZ,
+        layerZ,
+        outlineRampLengthMm(settings),
+        settings.rampAngleDeg,
+        plunge,
+        sampleSpacing,
+        climbForward
+      );
+      return appendPoints(points, ramp.points);
+    };
+
+    if (!bore) {
+      // No safe bore beside the join — linear ramp along the contour.
+      return fallBackLinear();
+    }
+
+    // Start on the far side of the bore so the helix finishes join-facing.
+    const joinAngle = Math.atan2(
+      entryStart.y - bore.center.y,
+      entryStart.x - bore.center.x
+    );
+    const facing = {
+      x: bore.center.x + Math.cos(joinAngle) * bore.helixR,
+      y: bore.center.y + Math.sin(joinAngle) * bore.helixR,
+    };
+
+    const startAngle = joinAngle + Math.PI;
+    const boreStart = {
+      x: bore.center.x + Math.cos(startAngle) * bore.helixR,
+      y: bore.center.y + Math.sin(startAngle) * bore.helixR,
+    };
+    const startZ = rampStartZ(boreStart.x, boreStart.y);
+    if (!ensureAt(boreStart.x, boreStart.y, startZ)) return false;
+
+    const rotDir = resolveInteriorHelixRotationDir(settings.climbMilling);
+    const helixFeed = settings.helixFeedRate > 0 ? settings.helixFeedRate : plunge;
+    const borePts = generateHelixBorePoints(bore.center, settings, startZ, layerZ, {
+      stockTopZ,
+      globals,
+      taper: true,
+      taperFromStart: true,
+      helixR: bore.helixR,
+      startAngle,
+      rotDir,
+      feedRate: helixFeed,
+    });
+    if (!appendPoints(points, borePts.points)) return false;
+
+    const helixEnd = lastPathPoint(points);
+    if (!helixEnd) return true;
+
+    const arcGuide = buildArcLengthGuide(contour, Math.max(sampleSpacing, 0.25));
+    if (arcGuide.totalLength <= 0) return true;
+    const joinS = findClosestSOnGuide(arcGuide, entryStart).s;
+    const joinFrame = sampleGuideAtS(arcGuide, joinS);
+    const tLen = Math.hypot(joinFrame.tx, joinFrame.ty) || 1;
+    const traverseTangent = {
+      x: joinFrame.tx / tLen,
+      y: joinFrame.ty / tLen,
+    };
+
+    const leadPts = buildPocketHelixLeadIn(
+      bore,
+      helixEnd,
+      { x: entryStart.x, y: entryStart.y },
+      traverseTangent,
+      linkOuter,
+      islands,
+      sampleSpacing,
+      layerZ,
+      settings.feedRate
+    );
+    if (!leadPts || leadPts.length === 0) {
+      // Bore finder already validated a short facing→join lead.
+      return appendPoints(points, [
+        { x: facing.x, y: facing.y, z: layerZ, feedRate: settings.feedRate },
+        { x: entryStart.x, y: entryStart.y, z: layerZ, feedRate: settings.feedRate },
+      ]);
+    }
+    return appendPoints(points, leadPts);
+  }
+
+  // Straight plunge (default).
+  const startZ = rampStartZ(entryStart.x, entryStart.y);
+  if (!ensureAt(entryStart.x, entryStart.y, startZ)) return false;
+  return appendStraightOutlineEntry(points, entryStart, startZ, layerZ, plunge, true);
+}
+
+function stepoverMmHint(settings: Operation['settings']): number {
+  return Math.max(settings.toolDiameter * (settings.stepover / 100), 0.1);
+}
+
 function generatePocketPath(
   op: Operation,
   ctx: CutZContext,
@@ -2544,7 +3041,13 @@ function generatePocketPath(
   }
 
   const loops = geometry?.loops?.filter((l) => l.length >= 3) ?? [];
-  const { outer, islands: rawIslands } = classifyPocketLoops(loops);
+  const { outer, islands: classifiedIslands } = classifyPocketLoops(loops);
+  const rawIslands = pocketKeepoutIslands(
+    classifiedIslands,
+    geometry?.floorHoleLoops,
+    settings.clearHoles === true
+  );
+  const outlineOnly = settings.outlineOnly === true;
   const cutExtent = pocketCutExtent(ctx, outer);
   let layers = cutLayersWorldZForExtent(cutExtent, settings.depthOffset, settings.stepDown);
   // Face-mill when the selected plane is at stock top (or flush): still cut once at the face.
@@ -2579,18 +3082,17 @@ function generatePocketPath(
   }
 
   const toolR = toolRadius(settings);
-  // Adaptive uses a slightly tighter stepover for more continuous engagement.
-  const stepoverFrac = settings.adaptiveMode
-    ? Math.max(settings.stepover * 0.85, 15)
-    : settings.stepover;
-  const stepover = Math.max(settings.toolDiameter * (stepoverFrac / 100), 0.1);
+  const stepover = Math.max(settings.toolDiameter * (settings.stepover / 100), 0.1);
   const stock = finishingStockAllowance(settings);
-  // Small extra clearance so straight links stay off island walls.
-  const keepout = toolR + stock + 0.15;
+  // Same wall offset model as outline: tool radius + additional radial offset.
+  // Positive = farther from the wall; negative = closer. Stock is left for finishing.
+  const wallOffset = Math.max(toolR + (settings.radialOffset ?? 0), 0.05);
+  const keepout = wallOffset + stock;
   const safeZ = safeHeightWorldZ(ctx, globals.safeHeight);
-  const cutFeed = settings.adaptiveMode ? adjustedCutFeed(settings) : baseCutFeed(settings);
+  const cutFeed = baseCutFeed(settings);
   const finishFeed = adjustedCutFeed(settings);
   const points: ToolpathPoint[] = [];
+  const entryType = settings.outlineEntryType ?? 'straight';
 
   // Tool-centerline region: inset outer wall; expand islands (bosses / voids).
   const densify = Math.max(stepover * 0.5, 0.5);
@@ -2603,25 +3105,87 @@ function generatePocketPath(
     allInsets.slice().sort((a, b) => Math.abs(signedLoopArea2D(b)) - Math.abs(signedLoopArea2D(a)))[0] ??
     [];
   const linkOuter = fullInset.length >= 3 ? fullInset : orientLoopCcw(outer);
-  const levels = buildContourParallelLevels(outer, rawIslands, keepout, stepover);
+  const allLevels = buildContourParallelLevels(outer, rawIslands, keepout, stepover);
+  // Outline only: wall perimeters (outer + island keepouts at level 0), no inward clear.
+  const levels = outlineOnly && allLevels.length > 0 ? [allLevels[0]] : allLevels;
+  const entryContour = pocketEntryContour(levels);
   const entry =
-    levels.length > 0 && levels[0].length > 0
-      ? nearestPointOnLoop2D(levels[0][0], loopCentroid2D(linkOuter).x, loopCentroid2D(linkOuter).y)
+    entryContour && entryContour.length >= 3
+      ? nearestPointOnLoop2D(entryContour, loopCentroid2D(linkOuter).x, loopCentroid2D(linkOuter).y)
           .point
-      : findPocketEntryPoint(linkOuter, islands, loopCentroid2D(linkOuter));
+      : levels.length > 0 && levels[0].length > 0
+        ? nearestPointOnLoop2D(levels[0][0], loopCentroid2D(linkOuter).x, loopCentroid2D(linkOuter).y)
+            .point
+        : findPocketEntryPoint(linkOuter, islands, loopCentroid2D(linkOuter));
 
-  points.push({ x: entry.x, y: entry.y, z: safeZ, rapid: true });
-
-  for (const layerZ of layers) {
-    const last = lastPathPoint(points);
-    if (last && (Math.abs(last.x - entry.x) > 0.05 || Math.abs(last.y - entry.y) > 0.05)) {
-      // Between Z layers: stay at safe Z while relocating (never skim through walls).
-      if (Math.abs(last.z - safeZ) > 1e-4) {
-        points.push({ x: last.x, y: last.y, z: safeZ, rapid: true });
+  const stockTopZ = cutExtent.cutTopZ;
+  const approachZ = outlineApproachWorldZ(stockTopZ, globals.safeHeight, settings.zStartOffset);
+  const climb = settings.climbMilling !== false;
+  const guide =
+    entryContour && entryContour.length >= 3
+      ? orientPocketRingForMilling(entryContour, climb, 0)
+      : [{ x: entry.x, y: entry.y, z: stockTopZ }];
+  const entryOnGuide =
+    guide.length >= 3
+      ? nearestPointOnLoop2D(guide, entry.x, entry.y).point
+      : entry;
+  const helixBore =
+    entryType === 'helix'
+      ? findPocketHelixBoreCenter(
+          linkOuter,
+          islands,
+          entryOnGuide,
+          resolveHelixRadius(settings),
+          guide.length >= 3 ? guide : undefined
+        )
+      : null;
+  const firstApproachXY = helixBore
+    ? {
+        x: helixBore.center.x + helixBore.helixR,
+        y: helixBore.center.y,
       }
-      points.push({ x: entry.x, y: entry.y, z: safeZ, rapid: true });
+    : entryOnGuide;
+
+  appendOutlineApproachToStart(
+    points,
+    firstApproachXY,
+    safeZ,
+    approachZ,
+    settings.plungeRate
+  );
+
+  const entryCtx: PocketEntryContext = {
+    entryType,
+    settings,
+    globals,
+    stockTopZ,
+    approachZ,
+  };
+
+  for (let li = 0; li < layers.length; li++) {
+    const layerZ = layers[li];
+    const fromZ = li === 0 ? approachZ : layers[li - 1];
+
+    if (
+      !appendPocketLayerEntry(
+        points,
+        entryType,
+        guide,
+        entryOnGuide,
+        fromZ,
+        layerZ,
+        settings,
+        globals,
+        stockTopZ,
+        linkOuter,
+        islands,
+        safeZ,
+        approachZ,
+        0
+      )
+    ) {
+      return points;
     }
-    points.push({ x: entry.x, y: entry.y, z: layerZ, feedRate: settings.plungeRate });
 
     if (
       !appendContourParallelFill(
@@ -2634,7 +3198,8 @@ function generatePocketPath(
         linkOuter,
         islands,
         settings.plungeRate,
-        stepover
+        stepover,
+        entryCtx
       )
     ) {
       return points;
@@ -2678,10 +3243,10 @@ function generatePocketPath(
     };
 
     if (settings.chipClearBeforeFinal === true) {
-      if (!appendFinishRings(toolR + stock, finishFeed, 1)) return points;
+      if (!appendFinishRings(wallOffset + stock, finishFeed, 1)) return points;
     }
     const passCount = Math.max(1, Math.round(settings.finishPassCount ?? 1));
-    if (!appendFinishRings(toolR, finishFeed, passCount)) return points;
+    if (!appendFinishRings(wallOffset, finishFeed, passCount)) return points;
   }
 
   const last = lastPathPoint(points);

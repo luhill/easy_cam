@@ -12,6 +12,12 @@ import {
 /** Trochoid samples classified as on-spur (debug overlay). */
 export const SPUR_TOOLPATH_COLOR = '#22c55e';
 
+/**
+ * Viewer-only lift (mm) so face-depth cuts stay visible above the mesh.
+ * Does not affect exported G-code / stored toolpath points.
+ */
+export const PREVIEW_TOOLPATH_Z_BIAS = 0.08;
+
 interface ToolpathLinesProps {
   segments: ToolpathSegment[];
   colorMode?: ToolpathColorMode;
@@ -48,6 +54,7 @@ const PathLine = memo(function PathLine({
       travelFeedRate,
       typeVisibility,
     };
+    const zBias = PREVIEW_TOOLPATH_Z_BIAS;
 
     for (let i = 0; i < segment.points.length - 1; i++) {
       const a = segment.points[i];
@@ -55,7 +62,7 @@ const PathLine = memo(function PathLine({
       const kind = classifyToolpathMove(a, b, op, travelFeedRate);
       if (typeVisibility && !typeVisibility[kind]) continue;
 
-      positions.push(a.x, a.y, a.z, b.x, b.y, b.z);
+      positions.push(a.x, a.y, a.z + zBias, b.x, b.y, b.z + zBias);
 
       const color = colorForToolpathEdge(a, b, segment, op, input, feedRange, scratch);
       colors.push(color.r, color.g, color.b);
@@ -73,8 +80,8 @@ const PathLine = memo(function PathLine({
   if (!geometry) return null;
 
   return (
-    <lineSegments geometry={geometry}>
-      <lineBasicMaterial vertexColors linewidth={2} />
+    <lineSegments geometry={geometry} renderOrder={10}>
+      <lineBasicMaterial vertexColors linewidth={2} depthWrite={false} />
     </lineSegments>
   );
 });
