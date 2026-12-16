@@ -283,6 +283,8 @@ export function defaultSettingsForOperation(type: OperationType): OperationDefau
       finishingPass: true,
       // Adaptive/spiral pocket clear comes later; keep the flag off for now.
       adaptiveMode: false,
+      // Match previous pocket behavior (vertical plunge) until the user picks ramp/helix.
+      outlineEntryType: 'straight',
     };
   }
   return { ...DEFAULT_SETTINGS };

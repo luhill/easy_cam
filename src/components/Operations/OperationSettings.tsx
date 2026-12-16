@@ -306,7 +306,9 @@ export function OperationSettings({ operation }: OperationSettingsProps) {
   }
 
   const adaptiveMode = isAdaptiveOutlineOperation(operation);
-  const entryType = operation.settings.outlineEntryType ?? 'linear';
+  const entryType =
+    operation.settings.outlineEntryType ??
+    (operation.type === 'pocket' ? 'straight' : 'linear');
 
   const entryTypeLabel: Record<OperationDefaults['outlineEntryType'], string> = {
     linear: 'Linear',
@@ -408,6 +410,59 @@ export function OperationSettings({ operation }: OperationSettingsProps) {
               Final wall finishing pass
             </label>
           </div>
+
+          <div className="setting-row entry-type-row">
+            <label>Entry type</label>
+            <select
+              value={entryType}
+              onChange={(e) =>
+                updateOperationSettings(operation.id, {
+                  outlineEntryType: e.target.value as OperationDefaults['outlineEntryType'],
+                })
+              }
+            >
+              {(Object.keys(entryTypeLabel) as OperationDefaults['outlineEntryType'][]).map(
+                (value) => (
+                  <option key={value} value={value}>
+                    {entryTypeLabel[value]}
+                  </option>
+                )
+              )}
+            </select>
+          </div>
+
+          {entryType === 'linear' && (
+            <SettingsGroup title="Linear entry">
+              <SettingFields
+                operation={operation}
+                fields={[
+                  { key: 'zStartOffset', label: 'Z Start Offset', unit: 'mm', step: 0.1 },
+                  ...LINEAR_ENTRY_FIELDS,
+                ]}
+              />
+            </SettingsGroup>
+          )}
+
+          {entryType === 'helix' && (
+            <SettingsGroup title="Helix entry">
+              <SettingFields
+                operation={operation}
+                fields={[
+                  { key: 'zStartOffset', label: 'Z Start Offset', unit: 'mm', step: 0.1 },
+                  ...HELIX_ENTRY_FIELDS,
+                ]}
+              />
+            </SettingsGroup>
+          )}
+
+          {entryType === 'straight' && (
+            <SettingsGroup title="Straight entry">
+              <p className="settings-group-note">
+                Plunges vertically at the pocket entry for the first cut and between each layer.
+              </p>
+            </SettingsGroup>
+          )}
+
           {operation.settings.finishingPass && (
             <SettingsGroup title="Finishing pass">
               <SettingFields operation={operation} fields={FINISHING_FIELDS} />
