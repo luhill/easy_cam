@@ -2080,8 +2080,12 @@ function loopWorthCutting(loop: LoopPoint[], minArea: number, stepover: number):
   if (loop.length < 3) return false;
   const area = Math.abs(signedLoopArea2D(loop));
   if (area >= minArea) return true;
-  // Thin legs often have small area but long perimeter after a pinch-off.
-  return loopPerimeter2D(loop) >= stepover * 3.5;
+  // Drop Clipper pinch-off micro-scraps (they shred the preview into ladders).
+  if (area < stepover * stepover * 0.08) return false;
+  const perim = loopPerimeter2D(loop);
+  // Thin legs: long perimeter and enough mean width to be a real channel remnant.
+  const meanWidth = perim > 1e-6 ? (2 * area) / perim : 0;
+  return perim >= stepover * 4 && meanWidth >= stepover * 0.35;
 }
 
 /**
@@ -2209,10 +2213,16 @@ function distToPolygonBoundary2D(x: number, y: number, loop: LoopPoint[]): numbe
 /**
  * Only split a contour when an edge chords *deep* through an island keepout.
  * Do not split for outer-boundary PIP noise — that created perimeter comb lifts.
+ *
+ * Clipper contours are closed polygons stored without a repeated first vertex,
+ * so callers must use the returned `closed` flag — not first≈last distance.
  */
-function splitLoopAvoidingKeepouts(loop: LoopPoint[], keepouts: LoopPoint[][]): LoopPoint[][] {
-  if (loop.length < 3) return [];
-  if (keepouts.length === 0) return [loop];
+function splitLoopAvoidingKeepouts(
+  loop: LoopPoint[],
+  keepouts: LoopPoint[][]
+): { parts: LoopPoint[][]; closed: boolean } {
+  if (loop.length < 3) return { parts: [], closed: false };
+  if (keepouts.length === 0) return { parts: [loop], closed: true };
 
   const edgeChordsKeepout = (a: LoopPoint, b: LoopPoint): boolean => {
     const len = Math.hypot(b.x - a.x, b.y - a.y);
@@ -2249,8 +2259,8 @@ function splitLoopAvoidingKeepouts(loop: LoopPoint[], keepouts: LoopPoint[][]): 
   }
   if (current.length >= 2) parts.push(current);
 
-  if (!broke) return [loop];
-  return parts.filter((p) => p.length >= 2);
+  if (!broke) return { parts: [loop], closed: true };
+  return { parts: parts.filter((p) => p.length >= 2), closed: false };
 }
 
 /**
@@ -2378,14 +2388,12 @@ function appendContourParallelFill(
         : signedLoopArea2D(raw) >= 0
           ? raw
           : [...raw].reverse();
-      const parts = splitLoopAvoidingKeepouts(oriented, pocketIslands);
+      const { parts, closed } = splitLoopAvoidingKeepouts(oriented, pocketIslands);
       for (const part of parts) {
         if (part.length < 2) continue;
+        // Closed Clipper rings need ≥3 verts; open keepout-split runs need ≥2.
+        if (closed && part.length < 3) continue;
         const poly = part.map((p) => ({ ...p }));
-        const closed =
-          poly.length >= 3 &&
-          Math.hypot(poly[0].x - poly[poly.length - 1].x, poly[0].y - poly[poly.length - 1].y) <
-            0.05;
         jobs.push({ poly, level: li, rootId: assignRoot(poly), closed });
       }
     }
@@ -2498,11 +2506,11 @@ function appendContourParallelFill(
     }
 
     // Leave closed rings slightly open when more work remains inside this nest
-    // so the next inward link can feed out from the seam.
+    // so the next inward link can feed out from the seam. Otherwise close the
+    // loop so rings read as true concentric paths (not open shreds).
     const moreInNest =
-      job.closed &&
-      remaining.some((j) => jobContainedInLoop(j.poly, poly));
-    if (job.closed && poly.length >= 3 && !moreInNest && remaining.length === 0) {
+      job.closed && remaining.some((j) => jobContainedInLoop(j.poly, poly));
+    if (job.closed && poly.length >= 3 && !moreInNest) {
       cutPts.push({ x: poly[0].x, y: poly[0].y, z, feedRate });
     }
     if (cutPts.length > 0 && !appendPoints(points, cutPts)) return false;
