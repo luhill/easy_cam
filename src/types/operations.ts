@@ -281,6 +281,8 @@ export function defaultSettingsForOperation(type: OperationType): OperationDefau
       // Face clearing stepover (% of tool Ø) — distinct from adaptive-outline trochoid advance.
       stepover: 40,
       finishingPass: true,
+      // Adaptive/spiral pocket clear comes later; keep the flag off for now.
+      adaptiveMode: false,
     };
   }
   return { ...DEFAULT_SETTINGS };

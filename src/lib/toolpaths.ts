@@ -2561,19 +2561,14 @@ function generatePocketPath(
   }
 
   const toolR = toolRadius(settings);
-  // Adaptive uses a slightly tighter stepover for more continuous engagement.
-  // Outline-only ignores adaptive fill densification.
-  const stepoverFrac =
-    !outlineOnly && settings.adaptiveMode
-      ? Math.max(settings.stepover * 0.85, 15)
-      : settings.stepover;
-  const stepover = Math.max(settings.toolDiameter * (stepoverFrac / 100), 0.1);
+  const stepover = Math.max(settings.toolDiameter * (settings.stepover / 100), 0.1);
   const stock = finishingStockAllowance(settings);
-  // Small extra clearance so straight links stay off island walls.
-  const keepout = toolR + stock + 0.15;
+  // Same wall offset model as outline: tool radius + additional radial offset.
+  // Positive = farther from the wall; negative = closer. Stock is left for finishing.
+  const wallOffset = Math.max(toolR + (settings.radialOffset ?? 0), 0.05);
+  const keepout = wallOffset + stock;
   const safeZ = safeHeightWorldZ(ctx, globals.safeHeight);
-  const cutFeed =
-    !outlineOnly && settings.adaptiveMode ? adjustedCutFeed(settings) : baseCutFeed(settings);
+  const cutFeed = baseCutFeed(settings);
   const finishFeed = adjustedCutFeed(settings);
   const points: ToolpathPoint[] = [];
 
@@ -2665,10 +2660,10 @@ function generatePocketPath(
     };
 
     if (settings.chipClearBeforeFinal === true) {
-      if (!appendFinishRings(toolR + stock, finishFeed, 1)) return points;
+      if (!appendFinishRings(wallOffset + stock, finishFeed, 1)) return points;
     }
     const passCount = Math.max(1, Math.round(settings.finishPassCount ?? 1));
-    if (!appendFinishRings(toolR, finishFeed, passCount)) return points;
+    if (!appendFinishRings(wallOffset, finishFeed, passCount)) return points;
   }
 
   const last = lastPathPoint(points);

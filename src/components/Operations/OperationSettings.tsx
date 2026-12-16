@@ -196,6 +196,9 @@ function fieldHint(operation: Operation, key: NumericSettingKey): string | undef
   if (key === 'finishingStockPercent') {
     return 'Radial finish allowance left on walls during roughing before the final finish pass.';
   }
+  if (key === 'radialOffset' && operation.type === 'pocket') {
+    return 'Extra tool-center distance from walls (+ farther from the wall, − closer). Applied to outer and island outlines.';
+  }
   if (key === 'boreTaperAngleDeg' && operation.type === 'helix') {
     return 'Set to 0 to disable. At each pass bottom the tool spirals outward to full diameter using stepover.';
   }
@@ -383,17 +386,6 @@ export function OperationSettings({ operation }: OperationSettingsProps) {
                 }
               />
               Clear over floor holes
-            </label>
-            <label className="checkbox-row">
-              <input
-                type="checkbox"
-                checked={operation.settings.adaptiveMode}
-                disabled={operation.settings.outlineOnly === true}
-                onChange={(e) =>
-                  updateOperationSettings(operation.id, { adaptiveMode: e.target.checked })
-                }
-              />
-              Adaptive pocket (tighter stepover / adjusted feed)
             </label>
             <label className="checkbox-row">
               <input
