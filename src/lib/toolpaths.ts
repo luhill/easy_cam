@@ -104,7 +104,13 @@ import {
   adjustedCuttingFeedMmMin,
   stepoverMmFromPercent,
 } from './feedsSpeedsCalculator';
-import { offsetClosedLoop2D } from './polygonOffset';
+import {
+  offsetClosedLoop2D,
+  offsetClosedLoops2DAll,
+  offsetRegionLoops2D,
+  regionBoundaryLoops,
+  type RegionLoops2D,
+} from './polygonOffset';
 export const MAX_TOOLPATH_POINTS = 500_000;
 
 export interface ToolpathGenerationResult {
@@ -1964,106 +1970,6 @@ function pointInPocketRegion(
   return true;
 }
 
-/** Contiguous X spans on a scanline that lie inside outer and outside islands. */
-function scanlinePocketSpans(
-  y: number,
-  minX: number,
-  maxX: number,
-  sampleDx: number,
-  outer: LoopPoint[],
-  islands: LoopPoint[][]
-): Array<{ x0: number; x1: number }> {
-  const spans: Array<{ x0: number; x1: number }> = [];
-  let runStart: number | null = null;
-  let lastInsideX: number | null = null;
-
-  for (let x = minX; x <= maxX + 1e-9; x += sampleDx) {
-    const inside = pointInPocketRegion(x, y, outer, islands);
-    if (inside) {
-      if (runStart === null) runStart = x;
-      lastInsideX = x;
-    } else if (runStart !== null && lastInsideX !== null) {
-      if (lastInsideX - runStart > 0.05) {
-        spans.push({ x0: runStart, x1: lastInsideX });
-      }
-      runStart = null;
-      lastInsideX = null;
-    }
-  }
-  if (runStart !== null && lastInsideX !== null && lastInsideX - runStart > 0.05) {
-    spans.push({ x0: runStart, x1: lastInsideX });
-  }
-  return spans;
-}
-
-/**
- * Zigzag hatch clipped to a (possibly non-convex) pocket: separate spans per
- * scanline so U-shapes / islands do not get bridged by min→max chords.
- */
-function zigzagFillLoop(
-  boundary: LoopPoint[],
-  stepover: number,
-  z: number,
-  feedRate: number,
-  islands: LoopPoint[][] = [],
-  linkClearanceZ?: number
-): ToolpathPoint[] {
-  if (boundary.length < 3 || stepover <= 1e-4) return [];
-
-  let minX = Infinity;
-  let maxX = -Infinity;
-  let minY = Infinity;
-  let maxY = -Infinity;
-  for (const p of boundary) {
-    minX = Math.min(minX, p.x);
-    maxX = Math.max(maxX, p.x);
-    minY = Math.min(minY, p.y);
-    maxY = Math.max(maxY, p.y);
-  }
-  // Pad slightly so edge spans are not clipped by sampling grid.
-  minX -= stepover;
-  maxX += stepover;
-
-  const points: ToolpathPoint[] = [];
-  let y = minY;
-  let direction = 1;
-  const sampleDx = Math.max(Math.min(stepover * 0.35, 0.75), 0.2);
-  const clearanceZ = linkClearanceZ ?? z + Math.max(stepover, 1);
-
-  while (y <= maxY + 1e-6) {
-    const spans = scanlinePocketSpans(y, minX, maxX, sampleDx, boundary, islands);
-    const ordered = direction === 1 ? spans : [...spans].reverse();
-
-    for (let s = 0; s < ordered.length; s++) {
-      const span = ordered[s];
-      const xStart = direction === 1 ? span.x0 : span.x1;
-      const xEnd = direction === 1 ? span.x1 : span.x0;
-      const last = points.length > 0 ? points[points.length - 1] : null;
-
-      if (last && (Math.abs(last.x - xStart) > 0.05 || Math.abs(last.y - y) > 0.05)) {
-        // Disconnected span (U-gap or island): lift, rapid XY, re-enter.
-        if (Math.abs(last.z - clearanceZ) > 1e-4) {
-          points.push({ x: last.x, y: last.y, z: clearanceZ, rapid: true });
-        }
-        points.push({ x: xStart, y, z: clearanceZ, rapid: true });
-        points.push({ x: xStart, y, z, feedRate });
-      } else if (!last) {
-        points.push({ x: xStart, y, z, feedRate });
-      } else if (Math.abs(last.y - y) > 1e-4) {
-        // Same column link from previous row endpoint.
-        points.push({ x: xStart, y, z, feedRate });
-      }
-
-      points.push({ x: xEnd, y, z, feedRate });
-    }
-
-    if (ordered.length > 0) direction *= -1;
-    y += stepover;
-  }
-
-  return points;
-}
-
 function classifyPocketLoops(loops: LoopPoint[][]): {
   outer: LoopPoint[] | null;
   islands: LoopPoint[][];
@@ -2104,34 +2010,210 @@ function findPocketEntryPoint(
   return fallback;
 }
 
-/** Concentric offset loops for adaptive pocket clearing (outside → inside). */
-function concentricPocketLoops(
-  outer: LoopPoint[],
-  toolR: number,
-  stepover: number,
-  radialExtra: number,
-  maxLoops = 80
-): LoopPoint[][] {
-  const loops: LoopPoint[][] = [];
-  // Inset first by tool radius (+ finish stock) so tool stays inside the pocket.
-  let current = offsetClosedLoop2D(orientLoopCcw(outer), -(toolR + radialExtra), {
-    maxSegmentLen: Math.max(toolR * 0.4, 0.5),
-  });
-  if (current.length < 3) return loops;
+function orientLoopCw(loop: LoopPoint[]): LoopPoint[] {
+  return signedLoopArea2D(loop) <= 0 ? loop.map((p) => ({ ...p })) : [...loop].reverse().map((p) => ({ ...p }));
+}
 
-  for (let i = 0; i < maxLoops; i++) {
-    if (current.length < 3) break;
-    const area = Math.abs(signedLoopArea2D(current));
-    if (area < toolR * toolR * 0.5) break;
-    loops.push(current);
-    const next = offsetClosedLoop2D(current, -stepover, {
-      maxSegmentLen: Math.max(stepover * 0.5, 0.5),
+/** Successive eroded pocket regions for contour-parallel clearing (outside → inside). */
+function buildContourParallelLevels(
+  outer: LoopPoint[],
+  islands: LoopPoint[][],
+  keepout: number,
+  stepover: number,
+  maxLevels = 120
+): LoopPoint[][][] {
+  const densify = Math.max(stepover * 0.5, 0.5);
+  const minArea = Math.max(stepover * stepover * 0.35, keepout * keepout * 0.2);
+
+  const insetOuters = offsetClosedLoops2DAll(orientLoopCcw(outer), -keepout, {
+    maxSegmentLen: densify,
+  }).map(orientLoopCcw);
+
+  const expandedIslands = islands
+    .map((island) =>
+      offsetClosedLoop2D(orientLoopCcw(island), keepout, { maxSegmentLen: densify })
+    )
+    .filter((l) => l.length >= 3)
+    .map(orientLoopCw);
+
+  if (insetOuters.length === 0) return [];
+
+  let region: RegionLoops2D = { outers: insetOuters, holes: expandedIslands };
+  const levels: LoopPoint[][][] = [];
+
+  for (let i = 0; i < maxLevels; i++) {
+    const boundaries = regionBoundaryLoops(region).filter(
+      (l) => Math.abs(signedLoopArea2D(l)) >= minArea
+    );
+    if (boundaries.length === 0) break;
+    levels.push(boundaries);
+
+    const next = offsetRegionLoops2D(region.outers, region.holes, -stepover, {
+      maxSegmentLen: densify,
     });
-    if (next.length < 3) break;
-    if (Math.abs(signedLoopArea2D(next)) >= area * 0.98) break;
-    current = next;
+    next.outers = next.outers
+      .map(orientLoopCcw)
+      .filter((l) => Math.abs(signedLoopArea2D(l)) >= minArea);
+    next.holes = next.holes
+      .map(orientLoopCw)
+      .filter((l) => Math.abs(signedLoopArea2D(l)) >= minArea * 0.25);
+    if (next.outers.length === 0) break;
+    region = next;
   }
-  return loops;
+
+  return levels;
+}
+
+function nearestPointOnLoop2D(
+  loop: LoopPoint[],
+  x: number,
+  y: number
+): { point: LoopPoint; index: number; dist: number } {
+  let bestI = 0;
+  let bestD = Infinity;
+  for (let i = 0; i < loop.length; i++) {
+    const p = loop[i];
+    const d = (p.x - x) * (p.x - x) + (p.y - y) * (p.y - y);
+    if (d < bestD) {
+      bestD = d;
+      bestI = i;
+    }
+  }
+  return { point: loop[bestI], index: bestI, dist: Math.sqrt(bestD) };
+}
+
+/** Rotate closed loop so it starts at the vertex nearest (x,y). */
+function rotateLoopNearest(loop: LoopPoint[], x: number, y: number): LoopPoint[] {
+  if (loop.length < 3) return loop;
+  const { index } = nearestPointOnLoop2D(loop, x, y);
+  if (index === 0) return loop.map((p) => ({ ...p }));
+  return [...loop.slice(index), ...loop.slice(0, index)].map((p) => ({ ...p }));
+}
+
+/**
+ * True when the straight XY link from A→B stays inside the machinable pocket
+ * (tool-centerline region: outer inset, outside island keepouts).
+ */
+function linkStaysInPocket(
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number,
+  outer: LoopPoint[],
+  islands: LoopPoint[][],
+  samples = 12
+): boolean {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len = Math.hypot(dx, dy);
+  if (len < 1e-6) return pointInPocketRegion(ax, ay, outer, islands);
+  const n = Math.max(samples, Math.ceil(len / 0.75));
+  for (let i = 0; i <= n; i++) {
+    const t = i / n;
+    if (!pointInPocketRegion(ax + dx * t, ay + dy * t, outer, islands)) return false;
+  }
+  return true;
+}
+
+/**
+ * Contour-parallel pocket fill: cut offset rings outside→inside with continuous
+ * feed links when they stay inside the pocket; safe-Z only between disconnected
+ * components (never XY-travel through walls at cut depth).
+ */
+function appendContourParallelFill(
+  points: ToolpathPoint[],
+  levels: LoopPoint[][][],
+  z: number,
+  feedRate: number,
+  climb: boolean,
+  safeZ: number,
+  pocketOuter: LoopPoint[],
+  pocketIslands: LoopPoint[][]
+): boolean {
+  let cursorX = points.length > 0 ? points[points.length - 1].x : 0;
+  let cursorY = points.length > 0 ? points[points.length - 1].y : 0;
+  let atCutZ = points.length > 0 && Math.abs(points[points.length - 1].z - z) < 1e-4;
+
+  for (const level of levels) {
+    const remaining = level.map((loop) => loop.map((p) => ({ ...p })));
+
+    while (remaining.length > 0) {
+      let bestIdx = 0;
+      let bestDist = Infinity;
+      for (let i = 0; i < remaining.length; i++) {
+        const { dist } = nearestPointOnLoop2D(remaining[i], cursorX, cursorY);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = i;
+        }
+      }
+
+      const raw = remaining.splice(bestIdx, 1)[0];
+      const oriented = climb
+        ? signedLoopArea2D(raw) >= 0
+          ? [...raw].reverse()
+          : raw
+        : signedLoopArea2D(raw) >= 0
+          ? raw
+          : [...raw].reverse();
+      const loop = rotateLoopNearest(oriented, cursorX, cursorY);
+      if (loop.length < 3) continue;
+
+      const start = loop[0];
+      const canFeedLink =
+        atCutZ &&
+        bestDist < 1e6 &&
+        linkStaysInPocket(cursorX, cursorY, start.x, start.y, pocketOuter, pocketIslands);
+
+      if (canFeedLink) {
+        if (bestDist > 0.05) {
+          if (
+            !appendPoints(points, [{ x: start.x, y: start.y, z, feedRate }])
+          ) {
+            return false;
+          }
+        }
+      } else {
+        const last = lastPathPoint(points);
+        if (last && Math.abs(last.z - safeZ) > 1e-4) {
+          if (!appendPoints(points, [{ x: last.x, y: last.y, z: safeZ, rapid: true }])) {
+            return false;
+          }
+        }
+        if (
+          !appendPoints(points, [
+            { x: start.x, y: start.y, z: safeZ, rapid: true },
+            { x: start.x, y: start.y, z, feedRate },
+          ])
+        ) {
+          return false;
+        }
+      }
+
+      const cutPts: ToolpathPoint[] = loop.map((p) => ({
+        x: p.x,
+        y: p.y,
+        z,
+        feedRate,
+      }));
+      const first = cutPts[0];
+      cutPts.push({ x: first.x, y: first.y, z, feedRate });
+      // Start already at loop[0]; skip duplicate first vertex when we just arrived.
+      const from = canFeedLink && bestDist <= 0.05 ? 0 : 1;
+      if (from < cutPts.length) {
+        if (!appendPoints(points, cutPts.slice(from))) return false;
+      }
+
+      const end = lastPathPoint(points);
+      if (end) {
+        cursorX = end.x;
+        cursorY = end.y;
+        atCutZ = true;
+      }
+    }
+  }
+
+  return true;
 }
 
 function appendClosedLoopCut(
@@ -2189,7 +2271,11 @@ function generatePocketPath(
   }
 
   const toolR = toolRadius(settings);
-  const stepover = Math.max(settings.toolDiameter * (settings.stepover / 100), 0.1);
+  // Adaptive uses a slightly tighter stepover for more continuous engagement.
+  const stepoverFrac = settings.adaptiveMode
+    ? Math.max(settings.stepover * 0.85, 15)
+    : settings.stepover;
+  const stepover = Math.max(settings.toolDiameter * (stepoverFrac / 100), 0.1);
   const stock = finishingStockAllowance(settings);
   const keepout = toolR + stock;
   const layers = cutLayersWorldZ(ctx, settings.depthOffset, settings.stepDown);
@@ -2198,75 +2284,111 @@ function generatePocketPath(
   const finishFeed = adjustedCutFeed(settings);
   const points: ToolpathPoint[] = [];
 
-  // Inset outer wall; expand islands (bosses / voids) so the tool stays clear.
+  // Tool-centerline region: inset outer wall; expand islands (bosses / voids).
+  const densify = Math.max(stepover * 0.5, 0.5);
   const inset = offsetClosedLoop2D(orientLoopCcw(outer), -keepout, {
-    maxSegmentLen: Math.max(stepover * 0.5, 0.5),
+    maxSegmentLen: densify,
   });
   const islands = rawIslands
     .map((island) =>
       offsetClosedLoop2D(orientLoopCcw(island), keepout, {
-        maxSegmentLen: Math.max(stepover * 0.5, 0.5),
+        maxSegmentLen: densify,
       })
     )
     .filter((l) => l.length >= 3);
 
   const boundary = inset.length >= 3 ? inset : orientLoopCcw(outer);
-  const entry = findPocketEntryPoint(boundary, islands, loopCentroid2D(boundary));
+  const levels = buildContourParallelLevels(outer, rawIslands, keepout, stepover);
+  const entry =
+    levels.length > 0 && levels[0].length > 0
+      ? nearestPointOnLoop2D(levels[0][0], loopCentroid2D(boundary).x, loopCentroid2D(boundary).y)
+          .point
+      : findPocketEntryPoint(boundary, islands, loopCentroid2D(boundary));
 
   points.push({ x: entry.x, y: entry.y, z: safeZ, rapid: true });
 
   for (const layerZ of layers) {
+    const last = lastPathPoint(points);
+    if (last && (Math.abs(last.x - entry.x) > 0.05 || Math.abs(last.y - entry.y) > 0.05)) {
+      // Between Z layers: stay at safe Z while relocating (never skim through walls).
+      if (Math.abs(last.z - safeZ) > 1e-4) {
+        points.push({ x: last.x, y: last.y, z: safeZ, rapid: true });
+      }
+      points.push({ x: entry.x, y: entry.y, z: safeZ, rapid: true });
+    }
     points.push({ x: entry.x, y: entry.y, z: layerZ, feedRate: settings.plungeRate });
 
-    if (settings.adaptiveMode) {
-      const concentric = concentricPocketLoops(outer, toolR, stepover, stock);
-      for (const loop of concentric) {
-        // Skip concentric samples that fall inside island keepouts.
-        const start = loop[0];
-        if (!pointInPocketRegion(start.x, start.y, boundary, islands)) continue;
-        const filtered = loop.filter((p) => pointInPocketRegion(p.x, p.y, boundary, islands));
-        if (filtered.length < 3) continue;
-        points.push({ x: filtered[0].x, y: filtered[0].y, z: layerZ, feedRate: cutFeed });
-        if (!appendClosedLoopCut(points, filtered, layerZ, cutFeed, settings.climbMilling)) {
-          return points;
-        }
-      }
-    } else {
-      const hatch = zigzagFillLoop(
-        boundary,
-        stepover,
+    if (
+      !appendContourParallelFill(
+        points,
+        levels,
         layerZ,
         cutFeed,
-        islands,
-        Math.min(safeZ, layerZ + Math.max(settings.liftAmount || 0, 1))
-      );
-      if (hatch.length > 0) {
-        if (!appendPoints(points, hatch)) return points;
-      }
+        settings.climbMilling,
+        safeZ,
+        boundary,
+        islands
+      )
+    ) {
+      return points;
     }
   }
 
   if (settings.finishingPass && layers.length > 0) {
     const finishZ = layers[layers.length - 1];
+
+    const moveToLoopStart = (loop: LoopPoint[]): LoopPoint[] | null => {
+      if (loop.length < 3) return null;
+      const last = lastPathPoint(points);
+      const rotated = last
+        ? rotateLoopNearest(
+            settings.climbMilling
+              ? signedLoopArea2D(loop) >= 0
+                ? [...loop].reverse()
+                : loop
+              : signedLoopArea2D(loop) >= 0
+                ? loop
+                : [...loop].reverse(),
+            last.x,
+            last.y
+          )
+        : loop;
+      const start = rotated[0];
+      const canLink =
+        last != null &&
+        Math.abs(last.z - finishZ) < 1e-4 &&
+        linkStaysInPocket(last.x, last.y, start.x, start.y, boundary, islands);
+      if (canLink) {
+        if (Math.hypot(last.x - start.x, last.y - start.y) > 0.05) {
+          points.push({ x: start.x, y: start.y, z: finishZ, feedRate: finishFeed });
+        }
+      } else {
+        if (last && Math.abs(last.z - safeZ) > 1e-4) {
+          points.push({ x: last.x, y: last.y, z: safeZ, rapid: true });
+        }
+        points.push({ x: start.x, y: start.y, z: safeZ, rapid: true });
+        points.push({ x: start.x, y: start.y, z: finishZ, feedRate: settings.plungeRate });
+      }
+      return rotated;
+    };
+
     if (settings.chipClearBeforeFinal === true) {
       const clearWall = offsetClosedLoop2D(orientLoopCcw(outer), -(toolR + stock), {
         maxSegmentLen: Math.max(toolR * 0.5, 0.5),
       });
-      if (clearWall.length >= 3) {
-        const start = clearWall[0];
-        points.push({ x: start.x, y: start.y, z: finishZ, feedRate: finishFeed });
-        appendClosedLoopCut(points, clearWall, finishZ, finishFeed, settings.climbMilling);
+      const rotated = moveToLoopStart(clearWall);
+      if (rotated) {
+        appendClosedLoopCut(points, rotated, finishZ, finishFeed, settings.climbMilling);
       }
     }
     const wall = offsetClosedLoop2D(orientLoopCcw(outer), -toolR, {
       maxSegmentLen: Math.max(toolR * 0.5, 0.5),
     });
-    if (wall.length >= 3) {
-      const start = wall[0];
-      points.push({ x: start.x, y: start.y, z: finishZ, feedRate: finishFeed });
+    const rotatedWall = moveToLoopStart(wall);
+    if (rotatedWall) {
       const passCount = Math.max(1, Math.round(settings.finishPassCount ?? 1));
       for (let i = 0; i < passCount; i++) {
-        appendClosedLoopCut(points, wall, finishZ, finishFeed, settings.climbMilling);
+        appendClosedLoopCut(points, rotatedWall, finishZ, finishFeed, settings.climbMilling);
       }
     }
   }
