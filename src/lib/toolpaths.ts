@@ -2139,8 +2139,8 @@ function rotateLoopNearest(loop: LoopPoint[], x: number, y: number): LoopPoint[]
 
 /**
  * True when the straight XY link from A→B stays in the machinable pocket.
- * Outer containment is lightly padded so valid wall-ring edges (on the
- * boundary) are not rejected — that previously caused perimeter comb lifts.
+ * Island keepouts are strict (no corner-cutting through bosses). Outer
+ * containment is lightly padded so approaches onto wall rings still work.
  */
 function linkStaysInPocket(
   ax: number,
@@ -2154,27 +2154,23 @@ function linkStaysInPocket(
   const dx = bx - ax;
   const dy = by - ay;
   const len = Math.hypot(dx, dy);
-  if (len < 1e-6) {
-    return (
-      !islands.some((isl) => pointInPolygon2D(ax, ay, isl)) &&
-      (pointInPolygon2D(ax, ay, outer) || distToPolygonBoundary2D(ax, ay, outer) < 0.75)
-    );
-  }
-  const n = Math.max(samples, Math.ceil(len / 0.35));
+  // Long cut-depth chords near islands are how walls get clipped — force safe-Z.
+  if (len > 3.5) return false;
+
+  const pointOk = (x: number, y: number): boolean => {
+    for (const isl of islands) {
+      // Reject anything inside the keepout, including near the boundary.
+      // Contour rings themselves are not validated edge-by-edge with this helper.
+      if (pointInPolygon2D(x, y, isl)) return false;
+    }
+    return pointInPolygon2D(x, y, outer) || distToPolygonBoundary2D(x, y, outer) < 0.75;
+  };
+
+  if (len < 1e-6) return pointOk(ax, ay);
+  const n = Math.max(samples, Math.ceil(len / 0.3));
   for (let i = 0; i <= n; i++) {
     const t = i / n;
-    const x = ax + dx * t;
-    const y = ay + dy * t;
-    // Hard reject: through an island keepout.
-    for (const isl of islands) {
-      if (pointInPolygon2D(x, y, isl) && distToPolygonBoundary2D(x, y, isl) > 0.4) {
-        return false;
-      }
-    }
-    // Soft outer: allow near-boundary (contour rings lie on the pocket edge).
-    if (!pointInPolygon2D(x, y, outer) && distToPolygonBoundary2D(x, y, outer) > 0.75) {
-      return false;
-    }
+    if (!pointOk(ax + dx * t, ay + dy * t)) return false;
   }
   return true;
 }
@@ -2389,22 +2385,6 @@ function appendContourParallelFill(
   return true;
 }
 
-function appendClosedLoopCut(
-  points: ToolpathPoint[],
-  loop: LoopPoint[],
-  z: number,
-  feedRate: number,
-  climb: boolean
-): boolean {
-  if (loop.length < 3) return true;
-  const ccw = signedLoopArea2D(loop) >= 0;
-  const traverse = climb === ccw ? [...loop].reverse() : loop;
-  const pts: ToolpathPoint[] = traverse.map((p) => ({ x: p.x, y: p.y, z, feedRate }));
-  const first = pts[0];
-  pts.push({ x: first.x, y: first.y, z, feedRate });
-  return appendPoints(points, pts);
-}
-
 function generatePocketPath(
   op: Operation,
   ctx: CutZContext,
@@ -2457,7 +2437,8 @@ function generatePocketPath(
     : settings.stepover;
   const stepover = Math.max(settings.toolDiameter * (stepoverFrac / 100), 0.1);
   const stock = finishingStockAllowance(settings);
-  const keepout = toolR + stock;
+  // Small extra clearance so straight links stay off island walls.
+  const keepout = toolR + stock + 0.15;
   const safeZ = safeHeightWorldZ(ctx, globals.safeHeight);
   const cutFeed = settings.adaptiveMode ? adjustedCutFeed(settings) : baseCutFeed(settings);
   const finishFeed = adjustedCutFeed(settings);
@@ -2465,18 +2446,15 @@ function generatePocketPath(
 
   // Tool-centerline region: inset outer wall; expand islands (bosses / voids).
   const densify = Math.max(stepover * 0.5, 0.5);
-  const inset = offsetClosedLoop2D(orientLoopCcw(outer), -keepout, {
-    maxSegmentLen: densify,
-  });
-  const islands = rawIslands
-    .map((island) =>
-      offsetClosedLoop2D(orientLoopCcw(island), keepout, {
-        maxSegmentLen: densify,
-      })
-    )
-    .filter((l) => l.length >= 3);
-
-  const boundary = inset.length >= 3 ? inset : orientLoopCcw(outer);
+  const { region: roughRegion, keepouts: islands } = pocketToolRegion(
+    outer,
+    rawIslands,
+    keepout,
+    densify
+  );
+  const boundary =
+    roughRegion.outers[0] ??
+    offsetClosedLoop2D(orientLoopCcw(outer), -keepout, { maxSegmentLen: densify });
   const levels = buildContourParallelLevels(outer, rawIslands, keepout, stepover);
   const entry =
     levels.length > 0 && levels[0].length > 0
@@ -2516,61 +2494,44 @@ function generatePocketPath(
 
   if (settings.finishingPass && layers.length > 0) {
     const finishZ = layers[layers.length - 1];
+    const finishDensify = Math.max(toolR * 0.5, 0.5);
 
-    const moveToLoopStart = (loop: LoopPoint[]): LoopPoint[] | null => {
-      if (loop.length < 3) return null;
-      const last = lastPathPoint(points);
-      const rotated = last
-        ? rotateLoopNearest(
-            settings.climbMilling
-              ? signedLoopArea2D(loop) >= 0
-                ? [...loop].reverse()
-                : loop
-              : signedLoopArea2D(loop) >= 0
-                ? loop
-                : [...loop].reverse(),
-            last.x,
-            last.y
+    /**
+     * Finish / chip-clear must use the boolean pocket region at the given
+     * clearance. Offsetting only the outer loop cuts straight through islands.
+     */
+    const appendFinishRings = (clearance: number, feed: number, passes: number): boolean => {
+      const { region, keepouts } = pocketToolRegion(outer, rawIslands, clearance, finishDensify);
+      const rings = regionBoundaryLoops(region).filter((l) => l.length >= 3);
+      if (rings.length === 0) return true;
+      const finishOuter =
+        region.outers[0] ??
+        offsetClosedLoop2D(orientLoopCcw(outer), -clearance, { maxSegmentLen: finishDensify });
+      for (let p = 0; p < passes; p++) {
+        if (
+          !appendContourParallelFill(
+            points,
+            [rings],
+            finishZ,
+            feed,
+            settings.climbMilling,
+            safeZ,
+            finishOuter,
+            keepouts,
+            settings.plungeRate
           )
-        : loop;
-      const start = rotated[0];
-      const canLink =
-        last != null &&
-        Math.abs(last.z - finishZ) < 1e-4 &&
-        linkStaysInPocket(last.x, last.y, start.x, start.y, boundary, islands);
-      if (canLink) {
-        if (Math.hypot(last.x - start.x, last.y - start.y) > 0.05) {
-          points.push({ x: start.x, y: start.y, z: finishZ, feedRate: finishFeed });
+        ) {
+          return false;
         }
-      } else {
-        if (last && Math.abs(last.z - safeZ) > 1e-4) {
-          points.push({ x: last.x, y: last.y, z: safeZ, rapid: true });
-        }
-        points.push({ x: start.x, y: start.y, z: safeZ, rapid: true });
-        points.push({ x: start.x, y: start.y, z: finishZ, feedRate: settings.plungeRate });
       }
-      return rotated;
+      return true;
     };
 
     if (settings.chipClearBeforeFinal === true) {
-      const clearWall = offsetClosedLoop2D(orientLoopCcw(outer), -(toolR + stock), {
-        maxSegmentLen: Math.max(toolR * 0.5, 0.5),
-      });
-      const rotated = moveToLoopStart(clearWall);
-      if (rotated) {
-        appendClosedLoopCut(points, rotated, finishZ, finishFeed, settings.climbMilling);
-      }
+      if (!appendFinishRings(toolR + stock, finishFeed, 1)) return points;
     }
-    const wall = offsetClosedLoop2D(orientLoopCcw(outer), -toolR, {
-      maxSegmentLen: Math.max(toolR * 0.5, 0.5),
-    });
-    const rotatedWall = moveToLoopStart(wall);
-    if (rotatedWall) {
-      const passCount = Math.max(1, Math.round(settings.finishPassCount ?? 1));
-      for (let i = 0; i < passCount; i++) {
-        appendClosedLoopCut(points, rotatedWall, finishZ, finishFeed, settings.climbMilling);
-      }
-    }
+    const passCount = Math.max(1, Math.round(settings.finishPassCount ?? 1));
+    if (!appendFinishRings(toolR, finishFeed, passCount)) return points;
   }
 
   const last = lastPathPoint(points);
