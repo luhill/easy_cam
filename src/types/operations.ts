@@ -257,6 +257,14 @@ export function defaultSettingsForOperation(type: OperationType): OperationDefau
       finishingPass: true,
     };
   }
+  if (type === 'pocket') {
+    return {
+      ...DEFAULT_SETTINGS,
+      // Face clearing stepover (% of tool Ø) — distinct from adaptive-outline trochoid advance.
+      stepover: 40,
+      finishingPass: true,
+    };
+  }
   return { ...DEFAULT_SETTINGS };
 }
 

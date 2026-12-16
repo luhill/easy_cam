@@ -41,16 +41,6 @@ function fromClipperPath(path: ClipperLib.Path, z: number): LoopPoint[] {
   }));
 }
 
-function pathArea2D(path: ClipperLib.Path): number {
-  let area = 0;
-  for (let i = 0; i < path.length; i++) {
-    const a = path[i];
-    const b = path[(i + 1) % path.length];
-    area += a.X * b.Y - b.X * a.Y;
-  }
-  return area / 2;
-}
-
 function densifyLoop(loop: LoopPoint[], maxSegmentLen: number): LoopPoint[] {
   if (loop.length < 2 || maxSegmentLen <= 0) return loop;
 
@@ -220,9 +210,73 @@ export interface RegionLoops2D {
   holes: LoopPoint[][];
 }
 
+function pointInLoop2D(x: number, y: number, loop: LoopPoint[]): boolean {
+  let inside = false;
+  for (let i = 0, j = loop.length - 1; i < loop.length; j = i++) {
+    const xi = loop[i].x;
+    const yi = loop[i].y;
+    const xj = loop[j].x;
+    const yj = loop[j].y;
+    const intersect =
+      yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 0.0) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function loopCentroid(loop: LoopPoint[]): { x: number; y: number } {
+  let x = 0;
+  let y = 0;
+  for (const p of loop) {
+    x += p.x;
+    y += p.y;
+  }
+  const n = Math.max(loop.length, 1);
+  return { x: x / n, y: y / n };
+}
+
+function orientLoopAreaSign(loop: LoopPoint[], wantPositive: boolean): LoopPoint[] {
+  const area = signedAreaLoop(loop);
+  const positive = area >= 0;
+  if (positive === wantPositive) return loop.map((p) => ({ ...p }));
+  return [...loop].reverse().map((p) => ({ ...p }));
+}
+
+/**
+ * Classify unordered Clipper contours into region outers (CCW) and holes (CW)
+ * by nesting (largest unbound loops are outers; loops inside them are holes).
+ */
+export function classifyRegionLoops2D(loops: LoopPoint[][]): RegionLoops2D {
+  const usable = loops.filter((l) => l.length >= 3 && Math.abs(signedAreaLoop(l)) > 1e-8);
+  const sorted = [...usable].sort(
+    (a, b) => Math.abs(signedAreaLoop(b)) - Math.abs(signedAreaLoop(a))
+  );
+  const outers: LoopPoint[][] = [];
+  const holes: LoopPoint[][] = [];
+
+  for (const loop of sorted) {
+    const c = loopCentroid(loop);
+    const insideOuter = outers.some((o) => pointInLoop2D(c.x, c.y, o));
+    if (!insideOuter) {
+      outers.push(orientLoopAreaSign(loop, true));
+      continue;
+    }
+    // Loop inside an outer: hole unless it sits inside an existing hole (nested island).
+    const insideHole = holes.some((h) => pointInLoop2D(c.x, c.y, h));
+    if (insideHole) {
+      outers.push(orientLoopAreaSign(loop, true));
+    } else {
+      holes.push(orientLoopAreaSign(loop, false));
+    }
+  }
+  return { outers, holes };
+}
+
 /**
  * Offset a planar region (outers CCW, holes CW) by deltaMm.
- * Negative delta erodes the pocket (shrink outers, expand holes).
+ * Negative delta erodes the pocket (shrink outers, expand holes) via
+ * independent offsets + boolean difference — ClipperOffset alone does not
+ * preserve hole topology, which previously collapsed fill to a single ring.
  */
 export function offsetRegionLoops2D(
   outers: LoopPoint[][],
@@ -230,12 +284,10 @@ export function offsetRegionLoops2D(
   deltaMm: number,
   options: PolygonOffsetOptions = {}
 ): RegionLoops2D {
-  const opts = { ...DEFAULT_OPTIONS, ...options };
   const usableOuters = outers.filter((l) => l.length >= 3);
   const usableHoles = holes.filter((l) => l.length >= 3);
   if (usableOuters.length === 0) return { outers: [], holes: [] };
 
-  const z = usableOuters[0][0]?.z ?? 0;
   if (Math.abs(deltaMm) < 1e-9) {
     return {
       outers: usableOuters.map((l) => l.map((p) => ({ ...p }))),
@@ -243,36 +295,47 @@ export function offsetRegionLoops2D(
     };
   }
 
-  const clipperOffset = new ClipperLib.ClipperOffset(opts.miterLimit, opts.arcTolerance);
+  // Erosion: shrink outers, expand holes, then re-boolean.
+  // Dilation: expand outers, shrink holes, then re-boolean.
+  const outerDelta = deltaMm;
+  const holeDelta = -deltaMm;
+
+  const nextOuterParts: LoopPoint[][] = [];
   for (const outer of usableOuters) {
-    // Positive area (CCW) = outer boundary.
-    const path = toClipperPath(outer);
-    if (pathArea2D(path) < 0) path.reverse();
-    clipperOffset.AddPath(path, opts.joinType, ClipperLib.EndType.etClosedPolygon);
+    nextOuterParts.push(
+      ...offsetClosedLoops2DAll(orientLoopAreaSign(outer, true), outerDelta, options)
+    );
   }
+
+  const nextHoleParts: LoopPoint[][] = [];
   for (const hole of usableHoles) {
-    // Negative area (CW) = hole.
-    const path = toClipperPath(hole);
-    if (pathArea2D(path) > 0) path.reverse();
-    clipperOffset.AddPath(path, opts.joinType, ClipperLib.EndType.etClosedPolygon);
+    // Expand/shrink from the hole's filled disk (CCW), then store as keepouts.
+    const expanded = offsetClosedLoops2DAll(
+      orientLoopAreaSign(hole, true),
+      holeDelta,
+      options
+    );
+    for (const part of expanded) {
+      if (part.length >= 3) nextHoleParts.push(orientLoopAreaSign(part, true));
+    }
   }
 
-  const solution: ClipperLib.Path[] = [];
-  clipperOffset.Execute(solution, deltaMm * CLIPPER_SCALE);
+  if (nextOuterParts.length === 0) return { outers: [], holes: [] };
 
-  const nextOuters: LoopPoint[][] = [];
-  const nextHoles: LoopPoint[][] = [];
-  for (const path of solution) {
-    if (path.length < 3) continue;
-    let loop = removeDuplicateClosingPoint(fromClipperPath(path, z));
-    if (opts.maxSegmentLen > 0) loop = densifyLoop(loop, opts.maxSegmentLen);
-    if (loop.length < 3) continue;
-    const area = signedAreaLoop(loop);
-    if (Math.abs(area) < 1e-8) continue;
-    if (area > 0) nextOuters.push(loop);
-    else nextHoles.push(loop);
+  if (nextHoleParts.length === 0) {
+    return {
+      outers: nextOuterParts.map((l) => orientLoopAreaSign(l, true)),
+      holes: [],
+    };
   }
-  return { outers: nextOuters, holes: nextHoles };
+
+  // Punch expanded holes out of each shrunk outer, then classify nesting.
+  const combined: LoopPoint[][] = [];
+  for (const outer of nextOuterParts) {
+    const diffs = differenceLoops2D(orientLoopAreaSign(outer, true), nextHoleParts);
+    combined.push(...diffs);
+  }
+  return classifyRegionLoops2D(combined);
 }
 
 /** All closed contours of a region (outers + holes), for contour-parallel cutting. */

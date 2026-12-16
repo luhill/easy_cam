@@ -135,7 +135,7 @@ function fieldLabel(operation: Operation, key: NumericSettingKey, fallback: stri
     return 'Bottom Widen Stepover';
   }
   if (operation.type === 'pocket' && key === 'stepover') {
-    return operation.settings.adaptiveMode ? 'Concentric Stepover' : fallback;
+    return 'Clearing Stepover';
   }
   return fallback;
 }
@@ -350,7 +350,7 @@ export function OperationSettings({ operation }: OperationSettingsProps) {
                   updateOperationSettings(operation.id, { adaptiveMode: e.target.checked })
                 }
               />
-              Adaptive pocket (concentric)
+              Adaptive pocket (tighter stepover / adjusted feed)
             </label>
             <label className="checkbox-row">
               <input
