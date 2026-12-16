@@ -106,7 +106,6 @@ import {
 import {
   offsetClosedLoop2D,
   offsetClosedLoops2DAll,
-  offsetRegionLoops2D,
   regionBoundaryLoops,
   differenceLoops2D,
   classifyRegionLoops2D,
@@ -2031,10 +2030,6 @@ function findPocketEntryPoint(
   return fallback;
 }
 
-function orientLoopCw(loop: LoopPoint[]): LoopPoint[] {
-  return signedLoopArea2D(loop) <= 0 ? loop.map((p) => ({ ...p })) : [...loop].reverse().map((p) => ({ ...p }));
-}
-
 /**
  * Build the tool-centerline pocket region: outer inset by keepout, minus island
  * keepouts. Always boolean-difference so the outer ring cannot cut through bosses.
@@ -2070,7 +2065,36 @@ function pocketToolRegion(
   return { region, keepouts };
 }
 
-/** Successive eroded pocket regions for contour-parallel clearing (outside → inside). */
+function loopPerimeter2D(loop: LoopPoint[]): number {
+  let perim = 0;
+  for (let i = 0; i < loop.length; i++) {
+    const a = loop[i];
+    const b = loop[(i + 1) % loop.length];
+    perim += Math.hypot(b.x - a.x, b.y - a.y);
+  }
+  return perim;
+}
+
+/** Keep cutting long thin remainders even when area is small (narrow channel / leg tips). */
+function loopWorthCutting(loop: LoopPoint[], minArea: number, stepover: number): boolean {
+  if (loop.length < 3) return false;
+  const area = Math.abs(signedLoopArea2D(loop));
+  if (area >= minArea) return true;
+  // Drop Clipper pinch-off micro-scraps (they shred the preview into ladders).
+  if (area < stepover * stepover * 0.08) return false;
+  const perim = loopPerimeter2D(loop);
+  // Thin legs: long perimeter and enough mean width to be a real channel remnant.
+  const meanWidth = perim > 1e-6 ? (2 * area) / perim : 0;
+  return perim >= stepover * 4 && meanWidth >= stepover * 0.35;
+}
+
+/**
+ * Contour-parallel rings as true constant-offset insets from the original
+ * pocket boundary (keepout + n×stepover), not recursive erosion of the prior
+ * ring. Recursive erosion pinches bent legs into a one-sided ribbon and leaves
+ * open corridors; independent insets stay parallel to both walls until the
+ * channel is too narrow for another ring.
+ */
 function buildContourParallelLevels(
   outer: LoopPoint[],
   islands: LoopPoint[][],
@@ -2079,33 +2103,23 @@ function buildContourParallelLevels(
   maxLevels = 120
 ): LoopPoint[][][] {
   const densify = Math.max(stepover * 0.5, 0.5);
-  const minArea = Math.max(stepover * stepover * 0.35, keepout * keepout * 0.2);
-
-  // Boolean-difference first so the outer ring never includes arcs through bosses.
-  const { region: initial } = pocketToolRegion(outer, islands, keepout, densify);
-  if (initial.outers.length === 0) return [];
-
-  let region: RegionLoops2D = initial;
+  const minArea = Math.max(stepover * stepover * 0.18, keepout * keepout * 0.12);
   const levels: LoopPoint[][][] = [];
+  let prevArea = Infinity;
 
   for (let i = 0; i < maxLevels; i++) {
-    const boundaries = regionBoundaryLoops(region).filter(
-      (l) => l.length >= 3 && Math.abs(signedLoopArea2D(l)) >= minArea
+    const clearance = keepout + i * stepover;
+    const { region } = pocketToolRegion(outer, islands, clearance, densify);
+    const boundaries = regionBoundaryLoops(region).filter((l) =>
+      loopWorthCutting(l, minArea, stepover)
     );
     if (boundaries.length === 0) break;
-    levels.push(boundaries);
 
-    const next = offsetRegionLoops2D(region.outers, region.holes, -stepover, {
-      maxSegmentLen: densify,
-    });
-    next.outers = next.outers
-      .map(orientLoopCcw)
-      .filter((l) => Math.abs(signedLoopArea2D(l)) >= minArea);
-    next.holes = next.holes
-      .map(orientLoopCw)
-      .filter((l) => Math.abs(signedLoopArea2D(l)) >= minArea * 0.25);
-    if (next.outers.length === 0) break;
-    region = next;
+    const area = boundaries.reduce((s, l) => s + Math.abs(signedLoopArea2D(l)), 0);
+    // Stop when inset no longer shrinks (numerical stall).
+    if (area >= prevArea * 0.98 && i > 0) break;
+    prevArea = area;
+    levels.push(boundaries);
   }
 
   return levels;
@@ -2139,8 +2153,9 @@ function rotateLoopNearest(loop: LoopPoint[], x: number, y: number): LoopPoint[]
 
 /**
  * True when the straight XY link from A→B stays in the machinable pocket.
- * Island keepouts are strict (no corner-cutting through bosses). Outer
- * containment is lightly padded so approaches onto wall rings still work.
+ * Island keepouts are always strict. Outer containment is padded so short
+ * adjacent-ring stepover links (especially at concave bends) can feed.
+ * Callers must also enforce max feed length — longer moves use clearance Z.
  */
 function linkStaysInPocket(
   ax: number,
@@ -2154,20 +2169,25 @@ function linkStaysInPocket(
   const dx = bx - ax;
   const dy = by - ay;
   const len = Math.hypot(dx, dy);
-  // Long cut-depth chords near islands are how walls get clipped — force safe-Z.
-  if (len > 3.5) return false;
+
+  const hitsIsland = (x: number, y: number): boolean => {
+    for (const isl of islands) {
+      if (pointInPolygon2D(x, y, isl)) return true;
+    }
+    return false;
+  };
+
+  // Adjacent-ring links are short; densified outers can reject them at concave
+  // bends. Pad outer containment for those only.
+  const outerPad = len <= 3.25 ? 2.75 : 1.0;
 
   const pointOk = (x: number, y: number): boolean => {
-    for (const isl of islands) {
-      // Reject anything inside the keepout, including near the boundary.
-      // Contour rings themselves are not validated edge-by-edge with this helper.
-      if (pointInPolygon2D(x, y, isl)) return false;
-    }
-    return pointInPolygon2D(x, y, outer) || distToPolygonBoundary2D(x, y, outer) < 0.75;
+    if (hitsIsland(x, y)) return false;
+    return pointInPolygon2D(x, y, outer) || distToPolygonBoundary2D(x, y, outer) < outerPad;
   };
 
   if (len < 1e-6) return pointOk(ax, ay);
-  const n = Math.max(samples, Math.ceil(len / 0.3));
+  const n = Math.max(samples, Math.ceil(len / 0.35));
   for (let i = 0; i <= n; i++) {
     const t = i / n;
     if (!pointOk(ax + dx * t, ay + dy * t)) return false;
@@ -2193,10 +2213,16 @@ function distToPolygonBoundary2D(x: number, y: number, loop: LoopPoint[]): numbe
 /**
  * Only split a contour when an edge chords *deep* through an island keepout.
  * Do not split for outer-boundary PIP noise — that created perimeter comb lifts.
+ *
+ * Clipper contours are closed polygons stored without a repeated first vertex,
+ * so callers must use the returned `closed` flag — not first≈last distance.
  */
-function splitLoopAvoidingKeepouts(loop: LoopPoint[], keepouts: LoopPoint[][]): LoopPoint[][] {
-  if (loop.length < 3) return [];
-  if (keepouts.length === 0) return [loop];
+function splitLoopAvoidingKeepouts(
+  loop: LoopPoint[],
+  keepouts: LoopPoint[][]
+): { parts: LoopPoint[][]; closed: boolean } {
+  if (loop.length < 3) return { parts: [], closed: false };
+  if (keepouts.length === 0) return { parts: [loop], closed: true };
 
   const edgeChordsKeepout = (a: LoopPoint, b: LoopPoint): boolean => {
     const len = Math.hypot(b.x - a.x, b.y - a.y);
@@ -2233,10 +2259,15 @@ function splitLoopAvoidingKeepouts(loop: LoopPoint[], keepouts: LoopPoint[][]): 
   }
   if (current.length >= 2) parts.push(current);
 
-  if (!broke) return [loop];
-  return parts.filter((p) => p.length >= 2);
+  if (!broke) return { parts: [loop], closed: true };
+  return { parts: parts.filter((p) => p.length >= 2), closed: false };
 }
 
+/**
+ * Approach the next cut start. Feed at cut depth only for short adjacent-ring
+ * links that stay in the pocket; otherwise clearance-Z jog (safe + rapid XY +
+ * plunge) between non-adjacent loops.
+ */
 function appendPocketApproach(
   points: ToolpathPoint[],
   x: number,
@@ -2246,22 +2277,27 @@ function appendPocketApproach(
   plungeRate: number,
   safeZ: number,
   pocketOuter: LoopPoint[],
-  pocketIslands: LoopPoint[][]
+  pocketIslands: LoopPoint[][],
+  maxFeedLinkLen = 2.5
 ): boolean {
   const last = lastPathPoint(points);
   const atCutZ = last != null && Math.abs(last.z - z) < 1e-4;
+  const dist = last != null ? Math.hypot(last.x - x, last.y - y) : Infinity;
+  const adjacent = dist <= maxFeedLinkLen + 1e-6;
   const canFeed =
     atCutZ &&
     last != null &&
+    adjacent &&
     linkStaysInPocket(last.x, last.y, x, y, pocketOuter, pocketIslands);
 
   if (canFeed) {
-    if (Math.hypot(last.x - x, last.y - y) > 0.05) {
+    if (dist > 0.05) {
       return appendPoints(points, [{ x, y, z, feedRate }]);
     }
     return true;
   }
 
+  // Clearance move between non-adjacent zones (or unsafe cut-depth chords).
   if (last && Math.abs(last.z - safeZ) > 1e-4) {
     if (!appendPoints(points, [{ x: last.x, y: last.y, z: safeZ, rapid: true }])) {
       return false;
@@ -2273,10 +2309,26 @@ function appendPocketApproach(
   ]);
 }
 
+/** True when job geometry lies inside parent (centroid, or most sample vertices). */
+function jobContainedInLoop(poly: LoopPoint[], parent: LoopPoint[]): boolean {
+  if (parent.length < 3 || poly.length < 1) return false;
+  const c = loopCentroid2D(poly);
+  if (pointInPolygon2D(c.x, c.y, parent)) return true;
+  let inside = 0;
+  const step = Math.max(1, Math.floor(poly.length / 8));
+  let samples = 0;
+  for (let i = 0; i < poly.length; i += step) {
+    samples++;
+    if (pointInPolygon2D(poly[i].x, poly[i].y, parent)) inside++;
+  }
+  return samples > 0 && inside / samples >= 0.6;
+}
+
 /**
- * Contour-parallel pocket fill: cut offset rings outside→inside with continuous
- * feed links when they stay inside the pocket; safe-Z only between disconnected
- * components (never XY-travel through walls/islands at cut depth).
+ * Contour-parallel pocket fill: cut offset rings outside→inside.
+ * Finish all concentric rings inside the nest just cleared before jumping to
+ * another zone. Feed at cut depth only between adjacent rings (~stepover);
+ * non-adjacent links use clearance-Z jogs.
  */
 function appendContourParallelFill(
   points: ToolpathPoint[],
@@ -2287,14 +2339,48 @@ function appendContourParallelFill(
   safeZ: number,
   pocketOuter: LoopPoint[],
   pocketIslands: LoopPoint[][],
-  plungeRate: number
+  plungeRate: number,
+  stepover = 2.5
 ): boolean {
   let cursorX = points.length > 0 ? points[points.length - 1].x : 0;
   let cursorY = points.length > 0 ? points[points.length - 1].y : 0;
+  // Adjacent ring spacing is ~stepover; allow a little slack for bend chords.
+  const maxFeedLinkLen = Math.max(stepover * 1.35, 1.25);
 
-  for (const level of levels) {
-    const jobs: LoopPoint[][] = [];
-    for (const raw of level) {
+  type Job = { poly: LoopPoint[]; level: number; rootId: number; closed: boolean };
+  const jobs: Job[] = [];
+
+  // Level-0 outer rings (area-positive) define nest roots / separate arms.
+  // Hole/island rings are not roots — their PIP interior is the keepout.
+  const roots: LoopPoint[][] = [];
+  if (levels.length > 0) {
+    for (const raw of levels[0]) {
+      if (raw.length >= 3 && signedLoopArea2D(raw) > 0) roots.push(raw);
+    }
+    if (roots.length === 0) {
+      for (const raw of levels[0]) {
+        if (raw.length >= 3) roots.push(raw);
+      }
+    }
+  }
+
+  const assignRoot = (poly: LoopPoint[]): number => {
+    const c = loopCentroid2D(poly);
+    let best = 0;
+    let bestD = Infinity;
+    for (let r = 0; r < roots.length; r++) {
+      if (pointInPolygon2D(c.x, c.y, roots[r])) return r;
+      const d = nearestPointOnLoop2D(roots[r], c.x, c.y).dist;
+      if (d < bestD) {
+        bestD = d;
+        best = r;
+      }
+    }
+    return best;
+  };
+
+  for (let li = 0; li < levels.length; li++) {
+    for (const raw of levels[li]) {
       const oriented = climb
         ? signedLoopArea2D(raw) >= 0
           ? [...raw].reverse()
@@ -2302,83 +2388,145 @@ function appendContourParallelFill(
         : signedLoopArea2D(raw) >= 0
           ? raw
           : [...raw].reverse();
-      // Keep rings continuous; only split rare long chords through bosses.
-      const parts = splitLoopAvoidingKeepouts(oriented, pocketIslands);
+      const { parts, closed } = splitLoopAvoidingKeepouts(oriented, pocketIslands);
       for (const part of parts) {
-        if (part.length >= 2) jobs.push(part);
+        if (part.length < 2) continue;
+        // Closed Clipper rings need ≥3 verts; open keepout-split runs need ≥2.
+        if (closed && part.length < 3) continue;
+        const poly = part.map((p) => ({ ...p }));
+        jobs.push({ poly, level: li, rootId: assignRoot(poly), closed });
+      }
+    }
+  }
+
+  const remaining = [...jobs];
+  /** Ring whose interior we must finish before leaving this zone. */
+  let activeNest: LoopPoint[] | null = null;
+  let activeRoot = -1;
+  let lastLevel = -1;
+
+  while (remaining.length > 0) {
+    // Drop the active nest once nothing remains inside it.
+    if (activeNest) {
+      const stillInside = remaining.some((j) => jobContainedInLoop(j.poly, activeNest!));
+      if (!stillInside) activeNest = null;
+    }
+
+    let bestIdx = 0;
+    let bestScore = Infinity;
+    for (let i = 0; i < remaining.length; i++) {
+      const job = remaining[i];
+      const poly = job.poly;
+      const d0 = Math.hypot(poly[0].x - cursorX, poly[0].y - cursorY);
+      const d1 = Math.hypot(
+        poly[poly.length - 1].x - cursorX,
+        poly[poly.length - 1].y - cursorY
+      );
+      let targetX = poly[0].x;
+      let targetY = poly[0].y;
+      let dist = Math.min(d0, d1);
+      if (job.closed) {
+        const nearest = nearestPointOnLoop2D(poly, cursorX, cursorY);
+        dist = nearest.dist;
+        targetX = nearest.point.x;
+        targetY = nearest.point.y;
+      } else if (d1 + 1e-6 < d0) {
+        targetX = poly[poly.length - 1].x;
+        targetY = poly[poly.length - 1].y;
+      }
+
+      const adjacent = dist <= maxFeedLinkLen + 1e-6;
+      const canFeed =
+        adjacent &&
+        linkStaysInPocket(cursorX, cursorY, targetX, targetY, pocketOuter, pocketIslands);
+
+      const inActiveNest = activeNest ? jobContainedInLoop(poly, activeNest) : false;
+      const sameRoot = activeRoot < 0 || job.rootId === activeRoot;
+
+      // Hard preference: finish concentric children inside the nest just cut
+      // before traveling to another zone / arm of the pocket.
+      let zonePenalty = 0;
+      if (activeNest && !inActiveNest) zonePenalty += 5000;
+      if (activeRoot >= 0 && !sameRoot && remaining.some((j) => j.rootId === activeRoot)) {
+        zonePenalty += 2000;
+      }
+
+      // Prefer the next inward level inside the nest; avoid skipping ahead.
+      const levelDelta =
+        lastLevel < 0 ? job.level : Math.abs(job.level - (lastLevel + (inActiveNest ? 1 : 0)));
+      const levelBias = inActiveNest
+        ? job.level < lastLevel
+          ? 80
+          : (job.level - lastLevel - 1) * 12
+        : job.level * 0.5;
+
+      // Prefer feedable adjacent rings; non-adjacent still allowed but scored
+      // higher so we clear nearby nest work before clearance-jogging away.
+      const score =
+        zonePenalty + dist + levelBias + levelDelta * 3 + (canFeed ? 0 : 25);
+      if (score < bestScore) {
+        bestScore = score;
+        bestIdx = i;
       }
     }
 
-    const remaining = jobs.map((j) => j.map((p) => ({ ...p })));
-    while (remaining.length > 0) {
-      let bestIdx = 0;
-      let bestDist = Infinity;
-      for (let i = 0; i < remaining.length; i++) {
-        const poly = remaining[i];
-        const d0 = Math.hypot(poly[0].x - cursorX, poly[0].y - cursorY);
-        const d1 = Math.hypot(
-          poly[poly.length - 1].x - cursorX,
-          poly[poly.length - 1].y - cursorY
-        );
-        const closed =
-          poly.length >= 3 &&
-          Math.hypot(poly[0].x - poly[poly.length - 1].x, poly[0].y - poly[poly.length - 1].y) <
-            0.05;
-        const dist = closed
-          ? nearestPointOnLoop2D(poly, cursorX, cursorY).dist
-          : Math.min(d0, d1);
-        if (dist < bestDist) {
-          bestDist = dist;
-          bestIdx = i;
-        }
-      }
+    const job = remaining.splice(bestIdx, 1)[0];
+    let poly = job.poly;
 
-      let poly = remaining.splice(bestIdx, 1)[0];
-      const closed =
-        poly.length >= 3 &&
-        Math.hypot(poly[0].x - poly[poly.length - 1].x, poly[0].y - poly[poly.length - 1].y) <
-          0.05;
+    if (job.closed) {
+      poly = rotateLoopNearest(poly, cursorX, cursorY);
+    } else if (
+      Math.hypot(poly[poly.length - 1].x - cursorX, poly[poly.length - 1].y - cursorY) + 1e-6 <
+      Math.hypot(poly[0].x - cursorX, poly[0].y - cursorY)
+    ) {
+      poly = [...poly].reverse();
+    }
 
-      if (closed) {
-        poly = rotateLoopNearest(poly, cursorX, cursorY);
-      } else if (
-        Math.hypot(poly[poly.length - 1].x - cursorX, poly[poly.length - 1].y - cursorY) + 1e-6 <
-        Math.hypot(poly[0].x - cursorX, poly[0].y - cursorY)
-      ) {
-        poly = [...poly].reverse();
-      }
+    const start = poly[0];
+    if (
+      !appendPocketApproach(
+        points,
+        start.x,
+        start.y,
+        z,
+        feedRate,
+        plungeRate,
+        safeZ,
+        pocketOuter,
+        pocketIslands,
+        maxFeedLinkLen
+      )
+    ) {
+      return false;
+    }
 
-      const start = poly[0];
-      if (
-        !appendPocketApproach(
-          points,
-          start.x,
-          start.y,
-          z,
-          feedRate,
-          plungeRate,
-          safeZ,
-          pocketOuter,
-          pocketIslands
-        )
-      ) {
-        return false;
-      }
+    const cutPts: ToolpathPoint[] = [];
+    for (let i = 1; i < poly.length; i++) {
+      cutPts.push({ x: poly[i].x, y: poly[i].y, z, feedRate });
+    }
 
-      const cutPts: ToolpathPoint[] = [];
-      for (let i = 1; i < poly.length; i++) {
-        cutPts.push({ x: poly[i].x, y: poly[i].y, z, feedRate });
-      }
-      if (closed && poly.length >= 3) {
-        cutPts.push({ x: poly[0].x, y: poly[0].y, z, feedRate });
-      }
-      if (cutPts.length > 0 && !appendPoints(points, cutPts)) return false;
+    // Leave closed rings slightly open when more work remains inside this nest
+    // so the next inward link can feed out from the seam. Otherwise close the
+    // loop so rings read as true concentric paths (not open shreds).
+    const moreInNest =
+      job.closed && remaining.some((j) => jobContainedInLoop(j.poly, poly));
+    if (job.closed && poly.length >= 3 && !moreInNest) {
+      cutPts.push({ x: poly[0].x, y: poly[0].y, z, feedRate });
+    }
+    if (cutPts.length > 0 && !appendPoints(points, cutPts)) return false;
 
-      const end = lastPathPoint(points);
-      if (end) {
-        cursorX = end.x;
-        cursorY = end.y;
-      }
+    const end = lastPathPoint(points);
+    if (end) {
+      cursorX = end.x;
+      cursorY = end.y;
+    }
+
+    lastLevel = job.level;
+    activeRoot = job.rootId;
+    // Spiral into outer (area-positive) rings only. Hole/island rings are
+    // keepout boundaries — their PIP interior is the island, not the pocket.
+    if (job.closed && signedLoopArea2D(poly) > 0) {
+      activeNest = poly;
     }
   }
 
@@ -2446,21 +2594,21 @@ function generatePocketPath(
 
   // Tool-centerline region: inset outer wall; expand islands (bosses / voids).
   const densify = Math.max(stepover * 0.5, 0.5);
-  const { region: roughRegion, keepouts: islands } = pocketToolRegion(
-    outer,
-    rawIslands,
-    keepout,
-    densify
-  );
-  const boundary =
-    roughRegion.outers[0] ??
-    offsetClosedLoop2D(orientLoopCcw(outer), -keepout, { maxSegmentLen: densify });
+  const { keepouts: islands } = pocketToolRegion(outer, rawIslands, keepout, densify);
+  // Largest inset component for link containment (never a tiny scrap).
+  const allInsets = offsetClosedLoops2DAll(orientLoopCcw(outer), -keepout, {
+    maxSegmentLen: densify,
+  });
+  const fullInset =
+    allInsets.slice().sort((a, b) => Math.abs(signedLoopArea2D(b)) - Math.abs(signedLoopArea2D(a)))[0] ??
+    [];
+  const linkOuter = fullInset.length >= 3 ? fullInset : orientLoopCcw(outer);
   const levels = buildContourParallelLevels(outer, rawIslands, keepout, stepover);
   const entry =
     levels.length > 0 && levels[0].length > 0
-      ? nearestPointOnLoop2D(levels[0][0], loopCentroid2D(boundary).x, loopCentroid2D(boundary).y)
+      ? nearestPointOnLoop2D(levels[0][0], loopCentroid2D(linkOuter).x, loopCentroid2D(linkOuter).y)
           .point
-      : findPocketEntryPoint(boundary, islands, loopCentroid2D(boundary));
+      : findPocketEntryPoint(linkOuter, islands, loopCentroid2D(linkOuter));
 
   points.push({ x: entry.x, y: entry.y, z: safeZ, rapid: true });
 
@@ -2483,9 +2631,10 @@ function generatePocketPath(
         cutFeed,
         settings.climbMilling,
         safeZ,
-        boundary,
+        linkOuter,
         islands,
-        settings.plungeRate
+        settings.plungeRate,
+        stepover
       )
     ) {
       return points;
@@ -2518,7 +2667,8 @@ function generatePocketPath(
             safeZ,
             finishOuter,
             keepouts,
-            settings.plungeRate
+            settings.plungeRate,
+            stepover
           )
         ) {
           return false;
