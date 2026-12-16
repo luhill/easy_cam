@@ -2269,6 +2269,172 @@ function splitLoopAvoidingKeepouts(loop: LoopPoint[], keepouts: LoopPoint[][]): 
  * links that stay in the pocket; otherwise clearance-Z jog (safe + rapid XY +
  * plunge) between non-adjacent loops.
  */
+/** Distance from (x,y) to the nearest cut segment at approximately layer Z. */
+function distToCutSegments2D(
+  x: number,
+  y: number,
+  points: ToolpathPoint[],
+  layerZ: number
+): number {
+  let min = Infinity;
+  for (let i = 1; i < points.length; i++) {
+    const a = points[i - 1];
+    const b = points[i];
+    if (a.rapid || b.rapid) continue;
+    if (Math.abs(a.z - layerZ) > 0.2 || Math.abs(b.z - layerZ) > 0.2) continue;
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len2 = dx * dx + dy * dy || 1;
+    let t = ((x - a.x) * dx + (y - a.y) * dy) / len2;
+    t = Math.max(0, Math.min(1, t));
+    min = Math.min(min, Math.hypot(x - (a.x + t * dx), y - (a.y + t * dy)));
+  }
+  return min;
+}
+
+/**
+ * Fill pockets that contour rings left empty (common in bent legs where
+ * erosion pinches into a left-side ribbon). Only cuts where samples are
+ * farther than ~0.55×stepover from existing paths — no full-face re-hatch.
+ * Non-adjacent spans use clearance-Z jogs.
+ */
+function appendGapFillZigzag(
+  points: ToolpathPoint[],
+  outers: LoopPoint[][],
+  islands: LoopPoint[][],
+  stepover: number,
+  z: number,
+  feedRate: number,
+  safeZ: number,
+  plungeRate: number,
+  linkOuter: LoopPoint[],
+  maxFeedLinkLen: number
+): boolean {
+  if (stepover <= 1e-4 || outers.length === 0) return true;
+  const sampleDx = Math.max(Math.min(stepover * 0.35, 0.75), 0.2);
+  // Only fill true voids — stay clear of existing contour rings (~stepover spacing).
+  const gapThresh = Math.max(stepover * 0.7, 0.45);
+
+  for (const boundary of outers) {
+    if (boundary.length < 3) continue;
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const p of boundary) {
+      minX = Math.min(minX, p.x);
+      maxX = Math.max(maxX, p.x);
+      minY = Math.min(minY, p.y);
+      maxY = Math.max(maxY, p.y);
+    }
+    minX -= stepover * 0.25;
+    maxX += stepover * 0.25;
+
+    const spanX = maxX - minX;
+    const spanY = maxY - minY;
+    const scanAlongY = spanY >= spanX;
+    let direction = 1;
+
+    if (scanAlongY) {
+      for (let y = minY; y <= maxY + 1e-6; y += stepover) {
+        // Build gap-only spans along this scanline.
+        const gapSpans: Array<{ x0: number; x1: number }> = [];
+        let runStart: number | null = null;
+        let lastX: number | null = null;
+        for (let x = minX; x <= maxX + 1e-9; x += sampleDx) {
+          const inPocket = pointInPocketRegion(x, y, boundary, islands);
+          const needsCut =
+            inPocket && distToCutSegments2D(x, y, points, z) > gapThresh;
+          if (needsCut) {
+            if (runStart === null) runStart = x;
+            lastX = x;
+          } else if (runStart !== null && lastX !== null) {
+            if (lastX - runStart > stepover * 0.4) {
+              gapSpans.push({ x0: runStart, x1: lastX });
+            }
+            runStart = null;
+            lastX = null;
+          }
+        }
+        if (runStart !== null && lastX !== null && lastX - runStart > stepover * 0.4) {
+          gapSpans.push({ x0: runStart, x1: lastX });
+        }
+        const ordered = direction === 1 ? gapSpans : [...gapSpans].reverse();
+        for (const span of ordered) {
+          const xStart = direction === 1 ? span.x0 : span.x1;
+          const xEnd = direction === 1 ? span.x1 : span.x0;
+          if (
+            !appendPocketApproach(
+              points,
+              xStart,
+              y,
+              z,
+              feedRate,
+              plungeRate,
+              safeZ,
+              linkOuter,
+              islands,
+              maxFeedLinkLen
+            )
+          ) {
+            return false;
+          }
+          if (!appendPoints(points, [{ x: xEnd, y, z, feedRate }])) return false;
+        }
+        if (ordered.length > 0) direction *= -1;
+      }
+    } else {
+      for (let x = minX; x <= maxX + 1e-6; x += stepover) {
+        const gapSpans: Array<{ y0: number; y1: number }> = [];
+        let runStart: number | null = null;
+        let lastY: number | null = null;
+        for (let y = minY; y <= maxY + 1e-9; y += sampleDx) {
+          const inPocket = pointInPocketRegion(x, y, boundary, islands);
+          const needsCut =
+            inPocket && distToCutSegments2D(x, y, points, z) > gapThresh;
+          if (needsCut) {
+            if (runStart === null) runStart = y;
+            lastY = y;
+          } else if (runStart !== null && lastY !== null) {
+            if (lastY - runStart > stepover * 0.4) {
+              gapSpans.push({ y0: runStart, y1: lastY });
+            }
+            runStart = null;
+            lastY = null;
+          }
+        }
+        if (runStart !== null && lastY !== null && lastY - runStart > stepover * 0.4) {
+          gapSpans.push({ y0: runStart, y1: lastY });
+        }
+        const ordered = direction === 1 ? gapSpans : [...gapSpans].reverse();
+        for (const span of ordered) {
+          const yStart = direction === 1 ? span.y0 : span.y1;
+          const yEnd = direction === 1 ? span.y1 : span.y0;
+          if (
+            !appendPocketApproach(
+              points,
+              x,
+              yStart,
+              z,
+              feedRate,
+              plungeRate,
+              safeZ,
+              linkOuter,
+              islands,
+              maxFeedLinkLen
+            )
+          ) {
+            return false;
+          }
+          if (!appendPoints(points, [{ x, y: yEnd, z, feedRate }])) return false;
+        }
+        if (ordered.length > 0) direction *= -1;
+      }
+    }
+  }
+  return true;
+}
+
 function appendPocketApproach(
   points: ToolpathPoint[],
   x: number,
@@ -2597,12 +2763,22 @@ function generatePocketPath(
 
   // Tool-centerline region: inset outer wall; expand islands (bosses / voids).
   const densify = Math.max(stepover * 0.5, 0.5);
-  const { keepouts: islands } = pocketToolRegion(outer, rawIslands, keepout, densify);
-  const fullInset = offsetClosedLoop2D(orientLoopCcw(outer), -keepout, {
+  const { region: roughRegion, keepouts: islands } = pocketToolRegion(
+    outer,
+    rawIslands,
+    keepout,
+    densify
+  );
+  // Largest inset component for link containment (never a tiny scrap).
+  const allInsets = offsetClosedLoops2DAll(orientLoopCcw(outer), -keepout, {
     maxSegmentLen: densify,
   });
+  const fullInset =
+    allInsets.slice().sort((a, b) => Math.abs(signedLoopArea2D(b)) - Math.abs(signedLoopArea2D(a)))[0] ??
+    [];
   const linkOuter = fullInset.length >= 3 ? fullInset : orientLoopCcw(outer);
   const levels = buildContourParallelLevels(outer, rawIslands, keepout, stepover);
+  const maxFeedLinkLen = Math.max(stepover * 1.35, 1.25);
   const entry =
     levels.length > 0 && levels[0].length > 0
       ? nearestPointOnLoop2D(levels[0][0], loopCentroid2D(linkOuter).x, loopCentroid2D(linkOuter).y)
@@ -2637,6 +2813,27 @@ function generatePocketPath(
       )
     ) {
       return points;
+    }
+
+    // Contour erosion can pinch bent legs into a left-side ribbon and leave an
+    // open corridor. Gap-fill only where samples are far from existing cuts.
+    const gapOuters =
+      roughRegion.outers.length > 0
+        ? roughRegion.outers
+        : allInsets.filter((l) => l.length >= 3);
+    if (gapOuters.length > 0) {
+      appendGapFillZigzag(
+        points,
+        gapOuters,
+        islands,
+        stepover,
+        layerZ,
+        cutFeed,
+        safeZ,
+        settings.plungeRate,
+        linkOuter,
+        maxFeedLinkLen
+      );
     }
   }
 
