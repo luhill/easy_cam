@@ -2094,11 +2094,11 @@ function buildContourParallelLevels(
   islands: LoopPoint[][],
   keepout: number,
   stepover: number,
-  maxLevels = 200
+  maxLevels = 120
 ): LoopPoint[][][] {
-  const densify = Math.max(stepover * 0.4, 0.35);
-  // Very low area floor so long thin channel remainders are kept.
-  const minArea = Math.max(stepover * stepover * 0.04, 0.12);
+  const densify = Math.max(stepover * 0.5, 0.5);
+  // Honor the configured stepover spacing — do not densify beyond it.
+  const minArea = Math.max(stepover * stepover * 0.35, keepout * keepout * 0.2);
 
   // Boolean-difference first so the outer ring never includes arcs through bosses.
   const { region: initial } = pocketToolRegion(outer, islands, keepout, densify);
@@ -2114,37 +2114,16 @@ function buildContourParallelLevels(
     if (boundaries.length === 0) break;
     levels.push(boundaries);
 
-    // Erode at half stepover so concentric rings overlap enough to clear wide
-    // channels / island corridors without a second zigzag hatch pass.
-    const erode = Math.max(stepover * 0.5, 0.12);
-
-    const next = offsetRegionLoops2D(region.outers, region.holes, -erode, {
+    const next = offsetRegionLoops2D(region.outers, region.holes, -stepover, {
       maxSegmentLen: densify,
     });
     next.outers = next.outers
       .map(orientLoopCcw)
-      .filter((l) => loopWorthCutting(l, minArea * 0.35, stepover));
+      .filter((l) => loopWorthCutting(l, minArea, stepover));
     next.holes = next.holes
       .map(orientLoopCw)
-      .filter((l) => loopWorthCutting(l, minArea * 0.2, stepover));
-    if (next.outers.length === 0) {
-      // Last-chance smaller erode when a step collapsed everything but the
-      // current remainder is still wide enough to need another ring.
-      const halfStep = Math.max(stepover * 0.4, 0.12);
-      if (erode > halfStep + 1e-6) {
-        const half = offsetRegionLoops2D(region.outers, region.holes, -halfStep, {
-          maxSegmentLen: densify,
-        });
-        half.outers = half.outers
-          .map(orientLoopCcw)
-          .filter((l) => loopWorthCutting(l, minArea * 0.35, stepover));
-        if (half.outers.length > 0) {
-          region = half;
-          continue;
-        }
-      }
-      break;
-    }
+      .filter((l) => loopWorthCutting(l, minArea * 0.25, stepover));
+    if (next.outers.length === 0) break;
     region = next;
   }
 
@@ -2283,156 +2262,6 @@ function splitLoopAvoidingKeepouts(loop: LoopPoint[], keepouts: LoopPoint[][]): 
 
   if (!broke) return [loop];
   return parts.filter((p) => p.length >= 2);
-}
-
-/** Contiguous X spans on a scanline that lie inside outer and outside islands. */
-function scanlinePocketSpans(
-  y: number,
-  minX: number,
-  maxX: number,
-  sampleDx: number,
-  outer: LoopPoint[],
-  islands: LoopPoint[][]
-): Array<{ x0: number; x1: number }> {
-  const spans: Array<{ x0: number; x1: number }> = [];
-  let runStart: number | null = null;
-  let lastInsideX: number | null = null;
-
-  for (let x = minX; x <= maxX + 1e-9; x += sampleDx) {
-    const inside = pointInPocketRegion(x, y, outer, islands);
-    if (inside) {
-      if (runStart === null) runStart = x;
-      lastInsideX = x;
-    } else if (runStart !== null && lastInsideX !== null) {
-      if (lastInsideX - runStart > 0.05) {
-        spans.push({ x0: runStart, x1: lastInsideX });
-      }
-      runStart = null;
-      lastInsideX = null;
-    }
-  }
-  if (runStart !== null && lastInsideX !== null && lastInsideX - runStart > 0.05) {
-    spans.push({ x0: runStart, x1: lastInsideX });
-  }
-  return spans;
-}
-
-/**
- * Zigzag hatch for island corridors contour rings can leave thin. Prefers
- * cut-depth feeds between connected spans.
- */
-function appendResidualZigzagFill(
-  points: ToolpathPoint[],
-  outers: LoopPoint[][],
-  islands: LoopPoint[][],
-  stepover: number,
-  z: number,
-  feedRate: number,
-  safeZ: number,
-  plungeRate: number,
-  linkOuter: LoopPoint[]
-): boolean {
-  if (stepover <= 1e-4 || outers.length === 0) return true;
-
-  const sampleDx = Math.max(Math.min(stepover * 0.35, 0.75), 0.2);
-
-  for (const boundary of outers) {
-    if (boundary.length < 3) continue;
-
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const p of boundary) {
-      minX = Math.min(minX, p.x);
-      maxX = Math.max(maxX, p.x);
-      minY = Math.min(minY, p.y);
-      maxY = Math.max(maxY, p.y);
-    }
-    minX -= stepover * 0.5;
-    maxX += stepover * 0.5;
-
-    const spanX = maxX - minX;
-    const spanY = maxY - minY;
-    const scanAlongY = spanY >= spanX;
-
-    let direction = 1;
-    if (scanAlongY) {
-      let y = minY;
-      while (y <= maxY + 1e-6) {
-        const spans = scanlinePocketSpans(y, minX, maxX, sampleDx, boundary, islands);
-        const ordered = direction === 1 ? spans : [...spans].reverse();
-        for (const span of ordered) {
-          const xStart = direction === 1 ? span.x0 : span.x1;
-          const xEnd = direction === 1 ? span.x1 : span.x0;
-          if (
-            !appendPocketApproach(
-              points,
-              xStart,
-              y,
-              z,
-              feedRate,
-              plungeRate,
-              safeZ,
-              linkOuter,
-              islands
-            )
-          ) {
-            return false;
-          }
-          if (!appendPoints(points, [{ x: xEnd, y, z, feedRate }])) return false;
-        }
-        if (ordered.length > 0) direction *= -1;
-        y += stepover;
-      }
-    } else {
-      let x = minX;
-      while (x <= maxX + 1e-6) {
-        const spans: Array<{ y0: number; y1: number }> = [];
-        let runStart: number | null = null;
-        let lastInside: number | null = null;
-        for (let y = minY; y <= maxY + 1e-9; y += sampleDx) {
-          const inside = pointInPocketRegion(x, y, boundary, islands);
-          if (inside) {
-            if (runStart === null) runStart = y;
-            lastInside = y;
-          } else if (runStart !== null && lastInside !== null) {
-            if (lastInside - runStart > 0.05) spans.push({ y0: runStart, y1: lastInside });
-            runStart = null;
-            lastInside = null;
-          }
-        }
-        if (runStart !== null && lastInside !== null && lastInside - runStart > 0.05) {
-          spans.push({ y0: runStart, y1: lastInside });
-        }
-        const ordered = direction === 1 ? spans : [...spans].reverse();
-        for (const span of ordered) {
-          const yStart = direction === 1 ? span.y0 : span.y1;
-          const yEnd = direction === 1 ? span.y1 : span.y0;
-          if (
-            !appendPocketApproach(
-              points,
-              x,
-              yStart,
-              z,
-              feedRate,
-              plungeRate,
-              safeZ,
-              linkOuter,
-              islands
-            )
-          ) {
-            return false;
-          }
-          if (!appendPoints(points, [{ x, y: yEnd, z, feedRate }])) return false;
-        }
-        if (ordered.length > 0) direction *= -1;
-        x += stepover;
-      }
-    }
-  }
-
-  return true;
 }
 
 function appendPocketApproach(
@@ -2755,20 +2584,10 @@ function generatePocketPath(
 
   // Tool-centerline region: inset outer wall; expand islands (bosses / voids).
   const densify = Math.max(stepover * 0.5, 0.5);
-  // All inset components (pre-boolean) — keep every corridor/leg, not only the largest.
-  const allInsets = offsetClosedLoops2DAll(orientLoopCcw(outer), -keepout, {
+  const { keepouts: islands } = pocketToolRegion(outer, rawIslands, keepout, densify);
+  const fullInset = offsetClosedLoop2D(orientLoopCcw(outer), -keepout, {
     maxSegmentLen: densify,
-  }).map(orientLoopCcw);
-  const { region: roughRegion, keepouts: islands } = pocketToolRegion(
-    outer,
-    rawIslands,
-    keepout,
-    densify
-  );
-  // Link containment: prefer the largest inset; short-link pad handles corridor bends.
-  const fullInset =
-    allInsets.slice().sort((a, b) => Math.abs(signedLoopArea2D(b)) - Math.abs(signedLoopArea2D(a)))[0] ??
-    [];
+  });
   const linkOuter = fullInset.length >= 3 ? fullInset : orientLoopCcw(outer);
   const levels = buildContourParallelLevels(outer, rawIslands, keepout, stepover);
   const entry =
@@ -2804,23 +2623,6 @@ function generatePocketPath(
       )
     ) {
       return points;
-    }
-
-    // Island corridors can leave thin uncleared bands between outer/hole rings.
-    // Hatch only when islands exist — open channels rely on denser contour rings
-    // alone so we do not add a second travel pattern.
-    if (islands.length > 0 && roughRegion.outers.length > 0) {
-      appendResidualZigzagFill(
-        points,
-        roughRegion.outers,
-        islands,
-        Math.max(stepover * 0.65, 0.15),
-        layerZ,
-        cutFeed,
-        safeZ,
-        settings.plungeRate,
-        linkOuter
-      );
     }
   }
 
