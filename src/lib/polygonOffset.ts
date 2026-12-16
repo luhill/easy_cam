@@ -18,10 +18,21 @@ export interface PolygonOffsetOptions {
   wallSide?: OutlineWallSide;
 }
 
+/**
+ * Round-join arc chord tolerance for CAM tool-centerline offsets.
+ * Clipper's default-scale 0.25 mm chords cut through acute tips (island corners);
+ * keep this tight so offset clearance stays within ~1% of the tool radius.
+ */
+export function camArcToleranceMm(absOffsetMm: number, maxSegmentLenMm = 0.3): number {
+  const segTol = Math.max(maxSegmentLenMm, 0.08);
+  return Math.min(0.025, Math.max(0.006, segTol * 0.08, Math.abs(absOffsetMm) * 0.015));
+}
+
 const DEFAULT_OPTIONS: Required<PolygonOffsetOptions> = {
   joinType: ClipperLib.JoinType.jtRound,
   miterLimit: 2,
-  arcTolerance: 0.25 * CLIPPER_SCALE,
+  // 0.025 mm — matches outline Minkowski offsets; 0.25 mm was clipping sharp tips.
+  arcTolerance: 0.025 * CLIPPER_SCALE,
   maxSegmentLen: 0,
   wallSide: 'exterior',
 };

@@ -190,4 +190,45 @@ assert(
   'pocket nested inside part (depth 1) is interior'
 );
 
+// Acute island tip: round-join arcs must keep tool-radius clearance (not chord through tip).
+function distPointToSeg(
+  px: number,
+  py: number,
+  ax: number,
+  ay: number,
+  bx: number,
+  by: number
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  if (lenSq < 1e-18) return Math.hypot(px - ax, py - ay);
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  return Math.hypot(px - ax - t * dx, py - ay - t * dy);
+}
+
+function minDistToLoop(point: LoopPoint, loop: LoopPoint[]): number {
+  let min = Infinity;
+  for (let i = 0; i < loop.length; i++) {
+    const a = loop[i];
+    const b = loop[(i + 1) % loop.length];
+    min = Math.min(min, distPointToSeg(point.x, point.y, a.x, a.y, b.x, b.y));
+  }
+  return min;
+}
+
+const acuteTip = pt(20, 0);
+const acuteIsland: LoopPoint[] = [acuteTip, pt(0, 3), pt(0, -3)];
+assert(signedLoopArea2D(acuteIsland) > 0, 'acute island should be CCW');
+const keepout = 2;
+const islandKeepout = offsetClosedLoop2D(acuteIsland, keepout, { maxSegmentLen: 1 });
+let tipClearance = Infinity;
+for (const p of islandKeepout) {
+  tipClearance = Math.min(tipClearance, minDistToLoop(p, acuteIsland));
+}
+assert(
+  tipClearance >= keepout * 0.97,
+  `acute tip keepout clearance ${tipClearance.toFixed(4)} must stay near tool radius ${keepout}`
+);
+
 console.log('polygonOffset tests passed');

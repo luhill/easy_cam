@@ -85,14 +85,16 @@ export function ToolPreviewLive({ timeline, toolDiameter }: ToolPreviewLiveProps
   });
 
   const r = Math.max(toolDiameter / 2, 0.05);
+  // Short stub endmill: height along +Z after X rotation. Tip (bottom) sits on the path.
+  const toolHeight = Math.max(r * 0.6, 0.2);
 
   return (
     <group ref={groupRef}>
-      <mesh ref={bodyRef} rotation={[Math.PI / 2, 0, 0]}>
-        <cylinderGeometry args={[r, r, Math.max(r * 0.6, 0.2), 16]} />
+      <mesh ref={bodyRef} rotation={[Math.PI / 2, 0, 0]} position={[0, 0, toolHeight / 2]}>
+        <cylinderGeometry args={[r, r, toolHeight, 16]} />
         <meshStandardMaterial color="#e2e8f0" metalness={0.35} roughness={0.45} />
       </mesh>
-      <mesh ref={ringRef} position={[0, 0, r * 0.35]}>
+      <mesh ref={ringRef} position={[0, 0, toolHeight * 0.85]}>
         <ringGeometry args={[r * 0.85, r, 24]} />
         <meshBasicMaterial color="#94a3b8" side={THREE.DoubleSide} />
       </mesh>
