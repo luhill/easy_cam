@@ -1982,6 +1982,35 @@ function classifyPocketLoops(loops: LoopPoint[][]): {
   return { outer: sorted[0], islands: sorted.slice(1) };
 }
 
+/** Match an island loop to a classified floor-hole loop (centroid + area). */
+function matchesFloorHoleLoop(loop: LoopPoint[], floorHoles: LoopPoint[][]): boolean {
+  if (floorHoles.length === 0 || loop.length < 3) return false;
+  const c = loopCentroid2D(loop);
+  const area = Math.abs(signedLoopArea2D(loop));
+  for (const hole of floorHoles) {
+    if (hole.length < 3) continue;
+    const hc = loopCentroid2D(hole);
+    if (Math.hypot(c.x - hc.x, c.y - hc.y) > 1.25) continue;
+    const holeArea = Math.abs(signedLoopArea2D(hole));
+    const areaTol = Math.max(holeArea, area, 1) * 0.35;
+    if (Math.abs(area - holeArea) <= areaTol) return true;
+  }
+  return false;
+}
+
+/**
+ * Islands that must remain keepouts. When clearHoles is on, drop floor openings
+ * (drilled holes with no walls rising into the pocket) so clearing covers them.
+ */
+function pocketKeepoutIslands(
+  islands: LoopPoint[][],
+  floorHoleLoops: LoopPoint[][] | undefined,
+  clearHoles: boolean
+): LoopPoint[][] {
+  if (!clearHoles || !floorHoleLoops || floorHoleLoops.length === 0) return islands;
+  return islands.filter((isl) => !matchesFloorHoleLoop(isl, floorHoleLoops));
+}
+
 /** Pocket floor Z from the selected face boundary (median vertex Z). */
 function pocketFaceWorldZ(outer: LoopPoint[], fallbackZ: number): number {
   if (outer.length === 0) return fallbackZ;
@@ -2544,7 +2573,13 @@ function generatePocketPath(
   }
 
   const loops = geometry?.loops?.filter((l) => l.length >= 3) ?? [];
-  const { outer, islands: rawIslands } = classifyPocketLoops(loops);
+  const { outer, islands: classifiedIslands } = classifyPocketLoops(loops);
+  const rawIslands = pocketKeepoutIslands(
+    classifiedIslands,
+    geometry?.floorHoleLoops,
+    settings.clearHoles === true
+  );
+  const outlineOnly = settings.outlineOnly === true;
   const cutExtent = pocketCutExtent(ctx, outer);
   let layers = cutLayersWorldZForExtent(cutExtent, settings.depthOffset, settings.stepDown);
   // Face-mill when the selected plane is at stock top (or flush): still cut once at the face.
@@ -2580,15 +2615,18 @@ function generatePocketPath(
 
   const toolR = toolRadius(settings);
   // Adaptive uses a slightly tighter stepover for more continuous engagement.
-  const stepoverFrac = settings.adaptiveMode
-    ? Math.max(settings.stepover * 0.85, 15)
-    : settings.stepover;
+  // Outline-only ignores adaptive fill densification.
+  const stepoverFrac =
+    !outlineOnly && settings.adaptiveMode
+      ? Math.max(settings.stepover * 0.85, 15)
+      : settings.stepover;
   const stepover = Math.max(settings.toolDiameter * (stepoverFrac / 100), 0.1);
   const stock = finishingStockAllowance(settings);
   // Small extra clearance so straight links stay off island walls.
   const keepout = toolR + stock + 0.15;
   const safeZ = safeHeightWorldZ(ctx, globals.safeHeight);
-  const cutFeed = settings.adaptiveMode ? adjustedCutFeed(settings) : baseCutFeed(settings);
+  const cutFeed =
+    !outlineOnly && settings.adaptiveMode ? adjustedCutFeed(settings) : baseCutFeed(settings);
   const finishFeed = adjustedCutFeed(settings);
   const points: ToolpathPoint[] = [];
 
@@ -2603,7 +2641,9 @@ function generatePocketPath(
     allInsets.slice().sort((a, b) => Math.abs(signedLoopArea2D(b)) - Math.abs(signedLoopArea2D(a)))[0] ??
     [];
   const linkOuter = fullInset.length >= 3 ? fullInset : orientLoopCcw(outer);
-  const levels = buildContourParallelLevels(outer, rawIslands, keepout, stepover);
+  const allLevels = buildContourParallelLevels(outer, rawIslands, keepout, stepover);
+  // Outline only: wall perimeters (outer + island keepouts at level 0), no inward clear.
+  const levels = outlineOnly && allLevels.length > 0 ? [allLevels[0]] : allLevels;
   const entry =
     levels.length > 0 && levels[0].length > 0
       ? nearestPointOnLoop2D(levels[0][0], loopCentroid2D(linkOuter).x, loopCentroid2D(linkOuter).y)

@@ -51,6 +51,16 @@ export interface OperationDefaults {
   finishPassCount: number;
   /** Extra full perimeter at roughing offset (bottom Z) at adjusted feed before the final outline. */
   chipClearBeforeFinal: boolean;
+  /**
+   * Pocket: cut only the outer/island wall outlines (no face clear).
+   * Finishing / chip-clear passes still run when finishingPass is on.
+   */
+  outlineOnly: boolean;
+  /**
+   * Pocket: mill over floor openings (drilled holes with no walls rising into the
+   * pocket). Raised islands with vertical walls are still kept out.
+   */
+  clearHoles: boolean;
   /** External cuts: climb (clockwise) vs conventional (counter-clockwise) */
   climbMilling: boolean;
   /** Drill: retract height above hole top between pecks (mm); 0 = retract to safe Z each peck */
@@ -107,6 +117,12 @@ export interface SelectedGeometry {
    * Kept coarse so toolpath regen stays cheap.
    */
   surfaceSamples?: LoopPoint[];
+  /**
+   * Pocket: inner boundary loops that are floor openings (no walls rising into the
+   * cut volume). Used with clearHoles so the tool can clear over drilled holes while
+   * still navigating around raised islands.
+   */
+  floorHoleLoops?: LoopPoint[][];
   /** @deprecated use holes[] */
   holeCenter?: LoopPoint;
   /** @deprecated use holes[] */
@@ -221,6 +237,8 @@ export const DEFAULT_SETTINGS: OperationDefaults = {
   finishingStockPercent: 7,
   finishPassCount: 1,
   chipClearBeforeFinal: true,
+  outlineOnly: false,
+  clearHoles: false,
   climbMilling: true,
   chipClearHeight: 2,
   peckClearance: 0.5,

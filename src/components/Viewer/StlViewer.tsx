@@ -37,6 +37,7 @@ import {
   getMeshIndex,
   isGroupSelected,
   mergeLoops,
+  pocketFloorHoleLoopsFromGeometry,
   removeGroupFromSelection,
   isHoleInSelection,
   type MeshIndex,
@@ -663,6 +664,10 @@ function StlMesh({
           op?.type === 'contour' && faceIndices.length > 0
             ? meshIndexRef.current.sampleSurfacePoints(faceIndices)
             : undefined;
+        const floorHoleLoops =
+          op?.type === 'pocket' && faceIndices.length > 0
+            ? pocketFloorHoleLoopsFromGeometry(meshIndexRef.current, loops)
+            : undefined;
         setOperationGeometry(
           activeOperationId,
           faceIndices.length > 0
@@ -670,6 +675,7 @@ function StlMesh({
                 faceIndices,
                 vertexIndices,
                 loops,
+                floorHoleLoops,
                 surfaceSamples,
                 entryPoint: existing.entryPoint,
                 toolStartPoint: existing.toolStartPoint,
@@ -698,16 +704,22 @@ function StlMesh({
         op && isOutlineOperation(op)
           ? mergeLoops(existing?.loops, group.loops)
           : mergeLoops(existing?.loops, groupLoops);
+      const resolvedLoops = loops && loops.length > 0 ? loops : groupLoops;
       const vertexIndices = collectVertexIndices(meshIndexRef.current, faceIndices);
       const surfaceSamples =
         op?.type === 'contour'
           ? meshIndexRef.current.sampleSurfacePoints(faceIndices)
           : existing?.surfaceSamples;
+      const floorHoleLoops =
+        op?.type === 'pocket'
+          ? pocketFloorHoleLoopsFromGeometry(meshIndexRef.current, resolvedLoops)
+          : undefined;
 
       setOperationGeometry(activeOperationId, {
         faceIndices,
         vertexIndices,
-        loops: loops && loops.length > 0 ? loops : groupLoops,
+        loops: resolvedLoops,
+        floorHoleLoops,
         surfaceSamples,
         entryPoint: existing?.entryPoint,
         toolStartPoint: existing?.toolStartPoint,

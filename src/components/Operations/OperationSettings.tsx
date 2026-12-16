@@ -20,6 +20,8 @@ type NumericSettingKey = Exclude<
   | 'adaptiveMode'
   | 'outlineEntryType'
   | 'chipClearBeforeFinal'
+  | 'outlineOnly'
+  | 'clearHoles'
 >;
 
 type FieldDef = {
@@ -345,13 +347,48 @@ export function OperationSettings({ operation }: OperationSettingsProps) {
       ) : operation.type === 'pocket' ? (
         <>
           <div className="settings-grid">
-            <SettingFields operation={operation} fields={[...BASE_FIELDS, ...POCKET_FIELDS]} />
+            <SettingFields
+              operation={operation}
+              fields={[
+                ...BASE_FIELDS.filter(
+                  (f) => !(operation.settings.outlineOnly && f.key === 'stepover')
+                ),
+                ...POCKET_FIELDS,
+              ]}
+            />
           </div>
           <div className="settings-checkboxes">
+            <label
+              className="checkbox-row"
+              title="Trace outer and island wall outlines only. Finishing / chip-clear still run when enabled."
+            >
+              <input
+                type="checkbox"
+                checked={operation.settings.outlineOnly === true}
+                onChange={(e) =>
+                  updateOperationSettings(operation.id, { outlineOnly: e.target.checked })
+                }
+              />
+              Outline only (no face clear)
+            </label>
+            <label
+              className="checkbox-row"
+              title="Mill over drilled openings in the floor (no walls rising into the pocket). Raised islands are still avoided. Re-select the pocket face if geometry was picked before this option existed."
+            >
+              <input
+                type="checkbox"
+                checked={operation.settings.clearHoles === true}
+                onChange={(e) =>
+                  updateOperationSettings(operation.id, { clearHoles: e.target.checked })
+                }
+              />
+              Clear over floor holes
+            </label>
             <label className="checkbox-row">
               <input
                 type="checkbox"
                 checked={operation.settings.adaptiveMode}
+                disabled={operation.settings.outlineOnly === true}
                 onChange={(e) =>
                   updateOperationSettings(operation.id, { adaptiveMode: e.target.checked })
                 }
