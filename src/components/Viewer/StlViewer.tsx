@@ -684,10 +684,20 @@ function StlMesh({
       }
 
       const faceIndices = [...new Set([...(existing?.faceIndices ?? []), ...group.faceIndices])];
+      // Prefer explicit outer + remaining loops so pocket islands stay available for keepout.
+      const groupLoops =
+        group.outerLoop && group.outerLoop.length >= 3
+          ? [
+              group.outerLoop,
+              ...group.loops.filter(
+                (l) => l !== group.outerLoop && l.length >= 3
+              ),
+            ]
+          : group.loops;
       const loops =
         op && isOutlineOperation(op)
           ? mergeLoops(existing?.loops, group.loops)
-          : existing?.loops;
+          : mergeLoops(existing?.loops, groupLoops);
       const vertexIndices = collectVertexIndices(meshIndexRef.current, faceIndices);
       const surfaceSamples =
         op?.type === 'contour'
@@ -697,7 +707,7 @@ function StlMesh({
       setOperationGeometry(activeOperationId, {
         faceIndices,
         vertexIndices,
-        loops: loops && loops.length > 0 ? loops : group.loops,
+        loops: loops && loops.length > 0 ? loops : groupLoops,
         surfaceSamples,
         entryPoint: existing?.entryPoint,
         toolStartPoint: existing?.toolStartPoint,

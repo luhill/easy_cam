@@ -1951,12 +1951,62 @@ function orientLoopCcw(loop: LoopPoint[]): LoopPoint[] {
   return signedLoopArea2D(loop) >= 0 ? loop.map((p) => ({ ...p })) : [...loop].reverse().map((p) => ({ ...p }));
 }
 
-/** Zigzag hatch lines clipped to a pocket polygon (scanline spans). */
+function pointInPocketRegion(
+  x: number,
+  y: number,
+  outer: LoopPoint[],
+  islands: LoopPoint[][]
+): boolean {
+  if (!pointInPolygon2D(x, y, outer)) return false;
+  for (const island of islands) {
+    if (island.length >= 3 && pointInPolygon2D(x, y, island)) return false;
+  }
+  return true;
+}
+
+/** Contiguous X spans on a scanline that lie inside outer and outside islands. */
+function scanlinePocketSpans(
+  y: number,
+  minX: number,
+  maxX: number,
+  sampleDx: number,
+  outer: LoopPoint[],
+  islands: LoopPoint[][]
+): Array<{ x0: number; x1: number }> {
+  const spans: Array<{ x0: number; x1: number }> = [];
+  let runStart: number | null = null;
+  let lastInsideX: number | null = null;
+
+  for (let x = minX; x <= maxX + 1e-9; x += sampleDx) {
+    const inside = pointInPocketRegion(x, y, outer, islands);
+    if (inside) {
+      if (runStart === null) runStart = x;
+      lastInsideX = x;
+    } else if (runStart !== null && lastInsideX !== null) {
+      if (lastInsideX - runStart > 0.05) {
+        spans.push({ x0: runStart, x1: lastInsideX });
+      }
+      runStart = null;
+      lastInsideX = null;
+    }
+  }
+  if (runStart !== null && lastInsideX !== null && lastInsideX - runStart > 0.05) {
+    spans.push({ x0: runStart, x1: lastInsideX });
+  }
+  return spans;
+}
+
+/**
+ * Zigzag hatch clipped to a (possibly non-convex) pocket: separate spans per
+ * scanline so U-shapes / islands do not get bridged by min→max chords.
+ */
 function zigzagFillLoop(
   boundary: LoopPoint[],
   stepover: number,
   z: number,
-  feedRate: number
+  feedRate: number,
+  islands: LoopPoint[][] = [],
+  linkClearanceZ?: number
 ): ToolpathPoint[] {
   if (boundary.length < 3 || stepover <= 1e-4) return [];
 
@@ -1970,33 +2020,88 @@ function zigzagFillLoop(
     minY = Math.min(minY, p.y);
     maxY = Math.max(maxY, p.y);
   }
+  // Pad slightly so edge spans are not clipped by sampling grid.
+  minX -= stepover;
+  maxX += stepover;
 
   const points: ToolpathPoint[] = [];
   let y = minY;
   let direction = 1;
-  // Coarse scan — only need span endpoints, not dense PIP samples.
-  const sampleDx = Math.max(stepover * 0.5, 0.75);
+  const sampleDx = Math.max(Math.min(stepover * 0.35, 0.75), 0.2);
+  const clearanceZ = linkClearanceZ ?? z + Math.max(stepover, 1);
 
   while (y <= maxY + 1e-6) {
-    let xMinIn: number | null = null;
-    let xMaxIn: number | null = null;
-    for (let x = minX; x <= maxX + 1e-6; x += sampleDx) {
-      if (pointInPolygon2D(x, y, boundary)) {
-        xMinIn = xMinIn === null ? x : Math.min(xMinIn, x);
-        xMaxIn = xMaxIn === null ? x : Math.max(xMaxIn, x);
+    const spans = scanlinePocketSpans(y, minX, maxX, sampleDx, boundary, islands);
+    const ordered = direction === 1 ? spans : [...spans].reverse();
+
+    for (let s = 0; s < ordered.length; s++) {
+      const span = ordered[s];
+      const xStart = direction === 1 ? span.x0 : span.x1;
+      const xEnd = direction === 1 ? span.x1 : span.x0;
+      const last = points.length > 0 ? points[points.length - 1] : null;
+
+      if (last && (Math.abs(last.x - xStart) > 0.05 || Math.abs(last.y - y) > 0.05)) {
+        // Disconnected span (U-gap or island): lift, rapid XY, re-enter.
+        if (Math.abs(last.z - clearanceZ) > 1e-4) {
+          points.push({ x: last.x, y: last.y, z: clearanceZ, rapid: true });
+        }
+        points.push({ x: xStart, y, z: clearanceZ, rapid: true });
+        points.push({ x: xStart, y, z, feedRate });
+      } else if (!last) {
+        points.push({ x: xStart, y, z, feedRate });
+      } else if (Math.abs(last.y - y) > 1e-4) {
+        // Same column link from previous row endpoint.
+        points.push({ x: xStart, y, z, feedRate });
       }
-    }
-    if (xMinIn !== null && xMaxIn !== null && xMaxIn - xMinIn > 0.05) {
-      const xStart = direction === 1 ? xMinIn : xMaxIn;
-      const xEnd = direction === 1 ? xMaxIn : xMinIn;
-      points.push({ x: xStart, y, z, feedRate });
+
       points.push({ x: xEnd, y, z, feedRate });
-      direction *= -1;
     }
+
+    if (ordered.length > 0) direction *= -1;
     y += stepover;
   }
 
   return points;
+}
+
+function classifyPocketLoops(loops: LoopPoint[][]): {
+  outer: LoopPoint[] | null;
+  islands: LoopPoint[][];
+} {
+  const usable = loops.filter((l) => l.length >= 3);
+  if (usable.length === 0) return { outer: null, islands: [] };
+  const sorted = [...usable].sort(
+    (a, b) => Math.abs(signedLoopArea2D(b)) - Math.abs(signedLoopArea2D(a))
+  );
+  return { outer: sorted[0], islands: sorted.slice(1) };
+}
+
+/** First point inside the machinable pocket (outer inset, outside islands). */
+function findPocketEntryPoint(
+  outer: LoopPoint[],
+  islands: LoopPoint[][],
+  fallback: { x: number; y: number }
+): { x: number; y: number } {
+  if (pointInPocketRegion(fallback.x, fallback.y, outer, islands)) return fallback;
+
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const p of outer) {
+    minX = Math.min(minX, p.x);
+    maxX = Math.max(maxX, p.x);
+    minY = Math.min(minY, p.y);
+    maxY = Math.max(maxY, p.y);
+  }
+  const dx = Math.max((maxX - minX) / 40, 0.5);
+  const dy = Math.max((maxY - minY) / 40, 0.5);
+  for (let y = minY; y <= maxY; y += dy) {
+    for (let x = minX; x <= maxX; x += dx) {
+      if (pointInPocketRegion(x, y, outer, islands)) return { x, y };
+    }
+  }
+  return fallback;
 }
 
 /** Concentric offset loops for adaptive pocket clearing (outside → inside). */
@@ -2056,7 +2161,7 @@ function generatePocketPath(
   }
 
   const loops = geometry?.loops?.filter((l) => l.length >= 3) ?? [];
-  const outer = largestLoop(loops);
+  const { outer, islands: rawIslands } = classifyPocketLoops(loops);
   if (!outer) {
     // Fallback: AABB zigzag when loops are missing.
     const { minX, maxX, minY, maxY } = getBounds(geometry);
@@ -2086,12 +2191,27 @@ function generatePocketPath(
   const toolR = toolRadius(settings);
   const stepover = Math.max(settings.toolDiameter * (settings.stepover / 100), 0.1);
   const stock = finishingStockAllowance(settings);
+  const keepout = toolR + stock;
   const layers = cutLayersWorldZ(ctx, settings.depthOffset, settings.stepDown);
   const safeZ = safeHeightWorldZ(ctx, globals.safeHeight);
   const cutFeed = settings.adaptiveMode ? adjustedCutFeed(settings) : baseCutFeed(settings);
   const finishFeed = adjustedCutFeed(settings);
   const points: ToolpathPoint[] = [];
-  const entry = loopCentroid2D(outer);
+
+  // Inset outer wall; expand islands (bosses / voids) so the tool stays clear.
+  const inset = offsetClosedLoop2D(orientLoopCcw(outer), -keepout, {
+    maxSegmentLen: Math.max(stepover * 0.5, 0.5),
+  });
+  const islands = rawIslands
+    .map((island) =>
+      offsetClosedLoop2D(orientLoopCcw(island), keepout, {
+        maxSegmentLen: Math.max(stepover * 0.5, 0.5),
+      })
+    )
+    .filter((l) => l.length >= 3);
+
+  const boundary = inset.length >= 3 ? inset : orientLoopCcw(outer);
+  const entry = findPocketEntryPoint(boundary, islands, loopCentroid2D(boundary));
 
   points.push({ x: entry.x, y: entry.y, z: safeZ, rapid: true });
 
@@ -2101,21 +2221,27 @@ function generatePocketPath(
     if (settings.adaptiveMode) {
       const concentric = concentricPocketLoops(outer, toolR, stepover, stock);
       for (const loop of concentric) {
+        // Skip concentric samples that fall inside island keepouts.
         const start = loop[0];
-        points.push({ x: start.x, y: start.y, z: layerZ, feedRate: cutFeed });
-        if (!appendClosedLoopCut(points, loop, layerZ, cutFeed, settings.climbMilling)) {
+        if (!pointInPocketRegion(start.x, start.y, boundary, islands)) continue;
+        const filtered = loop.filter((p) => pointInPocketRegion(p.x, p.y, boundary, islands));
+        if (filtered.length < 3) continue;
+        points.push({ x: filtered[0].x, y: filtered[0].y, z: layerZ, feedRate: cutFeed });
+        if (!appendClosedLoopCut(points, filtered, layerZ, cutFeed, settings.climbMilling)) {
           return points;
         }
       }
     } else {
-      const inset = offsetClosedLoop2D(orientLoopCcw(outer), -(toolR + stock), {
-        maxSegmentLen: Math.max(stepover * 0.5, 0.5),
-      });
-      if (inset.length >= 3) {
-        const hatch = zigzagFillLoop(inset, stepover, layerZ, cutFeed);
-        if (hatch.length > 0) {
-          if (!appendPoints(points, hatch)) return points;
-        }
+      const hatch = zigzagFillLoop(
+        boundary,
+        stepover,
+        layerZ,
+        cutFeed,
+        islands,
+        Math.min(safeZ, layerZ + Math.max(settings.liftAmount || 0, 1))
+      );
+      if (hatch.length > 0) {
+        if (!appendPoints(points, hatch)) return points;
       }
     }
   }
@@ -2123,7 +2249,6 @@ function generatePocketPath(
   if (settings.finishingPass && layers.length > 0) {
     const finishZ = layers[layers.length - 1];
     if (settings.chipClearBeforeFinal === true) {
-      // Chip-clear: one more wall-offset pass at stock allowance before final wall.
       const clearWall = offsetClosedLoop2D(orientLoopCcw(outer), -(toolR + stock), {
         maxSegmentLen: Math.max(toolR * 0.5, 0.5),
       });
