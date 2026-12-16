@@ -2138,8 +2138,9 @@ function rotateLoopNearest(loop: LoopPoint[], x: number, y: number): LoopPoint[]
 }
 
 /**
- * True when the straight XY link from A→B stays inside the machinable pocket
- * (tool-centerline region: outer inset, outside island keepouts).
+ * True when the straight XY link from A→B stays in the machinable pocket.
+ * Outer containment is lightly padded so valid wall-ring edges (on the
+ * boundary) are not rejected — that previously caused perimeter comb lifts.
  */
 function linkStaysInPocket(
   ax: number,
@@ -2153,50 +2154,90 @@ function linkStaysInPocket(
   const dx = bx - ax;
   const dy = by - ay;
   const len = Math.hypot(dx, dy);
-  if (len < 1e-6) return pointInPocketRegion(ax, ay, outer, islands);
-  // Dense sampling — short chords through circular bosses were slipping through.
+  if (len < 1e-6) {
+    return (
+      !islands.some((isl) => pointInPolygon2D(ax, ay, isl)) &&
+      (pointInPolygon2D(ax, ay, outer) || distToPolygonBoundary2D(ax, ay, outer) < 0.75)
+    );
+  }
   const n = Math.max(samples, Math.ceil(len / 0.35));
   for (let i = 0; i <= n; i++) {
     const t = i / n;
-    if (!pointInPocketRegion(ax + dx * t, ay + dy * t, outer, islands)) return false;
+    const x = ax + dx * t;
+    const y = ay + dy * t;
+    // Hard reject: through an island keepout.
+    for (const isl of islands) {
+      if (pointInPolygon2D(x, y, isl) && distToPolygonBoundary2D(x, y, isl) > 0.4) {
+        return false;
+      }
+    }
+    // Soft outer: allow near-boundary (contour rings lie on the pocket edge).
+    if (!pointInPolygon2D(x, y, outer) && distToPolygonBoundary2D(x, y, outer) > 0.75) {
+      return false;
+    }
   }
   return true;
 }
 
+function distToPolygonBoundary2D(x: number, y: number, loop: LoopPoint[]): number {
+  let min = Infinity;
+  for (let i = 0; i < loop.length; i++) {
+    const a = loop[i];
+    const b = loop[(i + 1) % loop.length];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const len2 = dx * dx + dy * dy || 1;
+    let t = ((x - a.x) * dx + (y - a.y) * dy) / len2;
+    t = Math.max(0, Math.min(1, t));
+    min = Math.min(min, Math.hypot(x - (a.x + t * dx), y - (a.y + t * dy)));
+  }
+  return min;
+}
+
 /**
- * Split a closed contour into open polylines whose edges stay outside island
- * keepouts. Prevents a single long edge from chord-cutting through a boss.
+ * Only split a contour when an edge chords *deep* through an island keepout.
+ * Do not split for outer-boundary PIP noise — that created perimeter comb lifts.
  */
-function splitLoopAvoidingKeepouts(
-  loop: LoopPoint[],
-  keepouts: LoopPoint[][],
-  outer: LoopPoint[]
-): LoopPoint[][] {
+function splitLoopAvoidingKeepouts(loop: LoopPoint[], keepouts: LoopPoint[][]): LoopPoint[][] {
   if (loop.length < 3) return [];
   if (keepouts.length === 0) return [loop];
 
-  const edgeOk = (a: LoopPoint, b: LoopPoint): boolean =>
-    linkStaysInPocket(a.x, a.y, b.x, b.y, outer, keepouts, 8);
+  const edgeChordsKeepout = (a: LoopPoint, b: LoopPoint): boolean => {
+    const len = Math.hypot(b.x - a.x, b.y - a.y);
+    // Short densified edges on a keepout ring are fine; only long chords are dangerous.
+    if (len < 1.25) return false;
+    const n = Math.max(4, Math.ceil(len / 0.5));
+    for (let i = 1; i < n; i++) {
+      const t = i / n;
+      const x = a.x + (b.x - a.x) * t;
+      const y = a.y + (b.y - a.y) * t;
+      for (const k of keepouts) {
+        if (pointInPolygon2D(x, y, k) && distToPolygonBoundary2D(x, y, k) > 0.5) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
 
   const parts: LoopPoint[][] = [];
   let current: LoopPoint[] = [];
+  let broke = false;
   for (let i = 0; i < loop.length; i++) {
     const a = loop[i];
     const b = loop[(i + 1) % loop.length];
     if (current.length === 0) current.push({ ...a });
-    if (edgeOk(a, b)) {
+    if (!edgeChordsKeepout(a, b)) {
       current.push({ ...b });
     } else {
+      broke = true;
       if (current.length >= 2) parts.push(current);
       current = [];
     }
   }
   if (current.length >= 2) parts.push(current);
 
-  // If the loop never broke, return as a single closed ring.
-  if (parts.length === 1 && parts[0].length >= loop.length) {
-    return [loop];
-  }
+  if (!broke) return [loop];
   return parts.filter((p) => p.length >= 2);
 }
 
@@ -2256,7 +2297,6 @@ function appendContourParallelFill(
   let cursorY = points.length > 0 ? points[points.length - 1].y : 0;
 
   for (const level of levels) {
-    // Split each ring so no edge chords through island keepouts, then treat as jobs.
     const jobs: LoopPoint[][] = [];
     for (const raw of level) {
       const oriented = climb
@@ -2266,7 +2306,8 @@ function appendContourParallelFill(
         : signedLoopArea2D(raw) >= 0
           ? raw
           : [...raw].reverse();
-      const parts = splitLoopAvoidingKeepouts(oriented, pocketIslands, pocketOuter);
+      // Keep rings continuous; only split rare long chords through bosses.
+      const parts = splitLoopAvoidingKeepouts(oriented, pocketIslands);
       for (const part of parts) {
         if (part.length >= 2) jobs.push(part);
       }
@@ -2278,7 +2319,6 @@ function appendContourParallelFill(
       let bestDist = Infinity;
       for (let i = 0; i < remaining.length; i++) {
         const poly = remaining[i];
-        // Prefer nearest endpoint for open chains; nearest vertex for closed rings.
         const d0 = Math.hypot(poly[0].x - cursorX, poly[0].y - cursorY);
         const d1 = Math.hypot(
           poly[poly.length - 1].x - cursorX,
