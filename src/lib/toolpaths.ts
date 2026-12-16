@@ -2368,17 +2368,10 @@ function appendContourParallelFill(
   for (let li = 0; li < levels.length; li++) {
     for (const raw of levels[li]) {
       if (raw.length < 3) continue;
-      const oriented = climb
-        ? signedLoopArea2D(raw) >= 0
-          ? [...raw].reverse()
-          : raw
-        : signedLoopArea2D(raw) >= 0
-          ? raw
-          : [...raw].reverse();
       // Contour rings already come from the boolean pocket region — do not
       // split them against island keepouts. That false-split keepout boundary
       // edges (midpoints PIP-inside) into open scraps with gaps.
-      const poly = oriented.map((p) => ({ ...p }));
+      const poly = orientPocketRingForMilling(raw, climb);
       jobs.push({ poly, level: li, rootId: assignRoot(poly), closed: true });
     }
   }
@@ -2590,6 +2583,21 @@ function pocketEntryContour(levels: LoopPoint[][][]): LoopPoint[] | null {
   return pool
     .slice()
     .sort((a, b) => Math.abs(signedLoopArea2D(b)) - Math.abs(signedLoopArea2D(a)))[0];
+}
+
+/**
+ * Orient a pocket ring for climb / conventional with a CW spindle (viewed from above).
+ * Positive-area rings are internal cuts (outer / nest walls) → climb travels CCW.
+ * Negative-area rings are external cuts (around islands) → climb travels CW.
+ * Conventional is the opposite. Matches "tool rolls along the surface being cut."
+ */
+function orientPocketRingForMilling(raw: LoopPoint[], climb: boolean): LoopPoint[] {
+  const area = signedLoopArea2D(raw);
+  const isInternalCut = area >= 0;
+  const wantCcw = climb ? isInternalCut : !isInternalCut;
+  const isCcw = area >= 0;
+  const loop = wantCcw === isCcw ? raw : [...raw].reverse();
+  return loop.map((p) => ({ ...p }));
 }
 
 type PocketHelixBore = { center: { x: number; y: number }; helixR: number };
@@ -2807,7 +2815,13 @@ function appendPocketLayerEntry(
 ): boolean {
   const plunge = settings.plungeRate;
   const sampleSpacing = pathSampleSpacing(globals.resolution);
-  const climbForward = settings.climbMilling !== false;
+  const climb = settings.climbMilling !== false;
+  // Contour is oriented for milling; always traverse it forward.
+  const contour =
+    entryContour.length >= 3
+      ? orientPocketRingForMilling(entryContour, climb)
+      : entryContour;
+  const climbForward = true;
 
   const ensureAt = (x: number, y: number, z: number): boolean => {
     const last = lastPathPoint(points);
@@ -2847,11 +2861,11 @@ function appendPocketLayerEntry(
 
   const resolvedType = entryType ?? 'straight';
 
-  if (resolvedType === 'linear' && entryContour.length >= 3) {
+  if (resolvedType === 'linear' && contour.length >= 3) {
     const startZ = rampStartZ(entryStart.x, entryStart.y);
     if (!ensureAt(entryStart.x, entryStart.y, startZ)) return false;
     const ramp = generateContourLinearRamp(
-      entryContour,
+      contour,
       entryStart,
       startZ,
       layerZ,
@@ -2864,36 +2878,25 @@ function appendPocketLayerEntry(
     return appendPoints(points, ramp.points);
   }
 
-  if (resolvedType === 'helix' && entryContour.length >= 3) {
+  if (resolvedType === 'helix' && contour.length >= 3) {
     const preferredR = resolveHelixRadius(settings);
     const bore = findPocketHelixBoreCenter(
       linkOuter,
       islands,
       entryStart,
       preferredR,
-      entryContour
+      contour
     );
 
-    const fallBackLinear = (): boolean => {
+    // Helix-only mode: never inject linear contour ramps as a fallback.
+    const fallBackStraight = (): boolean => {
       const startZ = rampStartZ(entryStart.x, entryStart.y);
       if (!ensureAt(entryStart.x, entryStart.y, startZ)) return false;
-      const ramp = generateContourLinearRamp(
-        entryContour,
-        entryStart,
-        startZ,
-        layerZ,
-        outlineRampLengthMm(settings),
-        settings.rampAngleDeg,
-        plunge,
-        sampleSpacing,
-        climbForward
-      );
-      return appendPoints(points, ramp.points);
+      return appendStraightOutlineEntry(points, entryStart, startZ, layerZ, plunge, true);
     };
 
     if (!bore) {
-      // Too tight for a bore beside the join — linear ramp on the contour.
-      return fallBackLinear();
+      return fallBackStraight();
     }
 
     // Start on the far side of the bore so the helix finishes join-facing.
@@ -2916,7 +2919,7 @@ function appendPocketLayerEntry(
         islands
       )
     ) {
-      return fallBackLinear();
+      return fallBackStraight();
     }
 
     const startAngle = joinAngle + Math.PI;
@@ -2944,15 +2947,14 @@ function appendPocketLayerEntry(
     const helixEnd = lastPathPoint(points);
     if (!helixEnd) return true;
 
-    const arcGuide = buildArcLengthGuide(entryContour, Math.max(sampleSpacing, 0.25));
+    const arcGuide = buildArcLengthGuide(contour, Math.max(sampleSpacing, 0.25));
     if (arcGuide.totalLength <= 0) return true;
     const joinS = findClosestSOnGuide(arcGuide, entryStart).s;
     const joinFrame = sampleGuideAtS(arcGuide, joinS);
     const tLen = Math.hypot(joinFrame.tx, joinFrame.ty) || 1;
-    const tangentSign = climbForward ? 1 : -1;
     const traverseTangent = {
-      x: (joinFrame.tx * tangentSign) / tLen,
-      y: (joinFrame.ty * tangentSign) / tLen,
+      x: joinFrame.tx / tLen,
+      y: joinFrame.ty / tLen,
     };
 
     const leadPts = buildPocketHelixLeadIn(
