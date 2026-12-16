@@ -2240,59 +2240,6 @@ function distToPolygonBoundary2D(x: number, y: number, loop: LoopPoint[]): numbe
 }
 
 /**
- * Only split a contour when an edge chords *deep* through an island keepout.
- * Do not split for outer-boundary PIP noise — that created perimeter comb lifts.
- *
- * Clipper contours are closed polygons stored without a repeated first vertex,
- * so callers must use the returned `closed` flag — not first≈last distance.
- */
-function splitLoopAvoidingKeepouts(
-  loop: LoopPoint[],
-  keepouts: LoopPoint[][]
-): { parts: LoopPoint[][]; closed: boolean } {
-  if (loop.length < 3) return { parts: [], closed: false };
-  if (keepouts.length === 0) return { parts: [loop], closed: true };
-
-  const edgeChordsKeepout = (a: LoopPoint, b: LoopPoint): boolean => {
-    const len = Math.hypot(b.x - a.x, b.y - a.y);
-    // Short densified edges on a keepout ring are fine; only long chords are dangerous.
-    if (len < 1.25) return false;
-    const n = Math.max(4, Math.ceil(len / 0.5));
-    for (let i = 1; i < n; i++) {
-      const t = i / n;
-      const x = a.x + (b.x - a.x) * t;
-      const y = a.y + (b.y - a.y) * t;
-      for (const k of keepouts) {
-        if (pointInPolygon2D(x, y, k) && distToPolygonBoundary2D(x, y, k) > 0.5) {
-          return true;
-        }
-      }
-    }
-    return false;
-  };
-
-  const parts: LoopPoint[][] = [];
-  let current: LoopPoint[] = [];
-  let broke = false;
-  for (let i = 0; i < loop.length; i++) {
-    const a = loop[i];
-    const b = loop[(i + 1) % loop.length];
-    if (current.length === 0) current.push({ ...a });
-    if (!edgeChordsKeepout(a, b)) {
-      current.push({ ...b });
-    } else {
-      broke = true;
-      if (current.length >= 2) parts.push(current);
-      current = [];
-    }
-  }
-  if (current.length >= 2) parts.push(current);
-
-  if (!broke) return { parts: [loop], closed: true };
-  return { parts: parts.filter((p) => p.length >= 2), closed: false };
-}
-
-/**
  * Approach the next cut start. Feed at cut depth only for short adjacent-ring
  * links that stay in the pocket; otherwise clearance-Z jog (safe + rapid XY +
  * plunge) between non-adjacent loops.
@@ -2410,6 +2357,7 @@ function appendContourParallelFill(
 
   for (let li = 0; li < levels.length; li++) {
     for (const raw of levels[li]) {
+      if (raw.length < 3) continue;
       const oriented = climb
         ? signedLoopArea2D(raw) >= 0
           ? [...raw].reverse()
@@ -2417,14 +2365,11 @@ function appendContourParallelFill(
         : signedLoopArea2D(raw) >= 0
           ? raw
           : [...raw].reverse();
-      const { parts, closed } = splitLoopAvoidingKeepouts(oriented, pocketIslands);
-      for (const part of parts) {
-        if (part.length < 2) continue;
-        // Closed Clipper rings need ≥3 verts; open keepout-split runs need ≥2.
-        if (closed && part.length < 3) continue;
-        const poly = part.map((p) => ({ ...p }));
-        jobs.push({ poly, level: li, rootId: assignRoot(poly), closed });
-      }
+      // Contour rings already come from the boolean pocket region — do not
+      // split them against island keepouts. That false-split keepout boundary
+      // edges (midpoints PIP-inside) into open scraps with gaps.
+      const poly = oriented.map((p) => ({ ...p }));
+      jobs.push({ poly, level: li, rootId: assignRoot(poly), closed: true });
     }
   }
 
@@ -2534,13 +2479,15 @@ function appendContourParallelFill(
       cutPts.push({ x: poly[i].x, y: poly[i].y, z, feedRate });
     }
 
-    // Leave closed rings slightly open when more work remains inside this nest
-    // so the next inward link can feed out from the seam. Otherwise close the
-    // loop so rings read as true concentric paths (not open shreds).
-    const moreInNest =
-      job.closed && remaining.some((j) => jobContainedInLoop(j.poly, poly));
-    if (job.closed && poly.length >= 3 && !moreInNest) {
-      cutPts.push({ x: poly[0].x, y: poly[0].y, z, feedRate });
+    // Always close Clipper rings (first vertex is not repeated). Leaving a
+    // seam open for nest linking produced visible gaps on outline-only and
+    // any outer ring that still had children inside.
+    if (job.closed && poly.length >= 3) {
+      const last = poly[poly.length - 1];
+      const startPt = poly[0];
+      if (Math.hypot(last.x - startPt.x, last.y - startPt.y) > 1e-4) {
+        cutPts.push({ x: startPt.x, y: startPt.y, z, feedRate });
+      }
     }
     if (cutPts.length > 0 && !appendPoints(points, cutPts)) return false;
 
