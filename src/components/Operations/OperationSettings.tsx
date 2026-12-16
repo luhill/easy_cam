@@ -576,7 +576,7 @@ export function OperationSettings({ operation }: OperationSettingsProps) {
         <div className="operation-settings-footer">
           <HintTooltip
             placement="top"
-            text="Select a top face. Standard mode uses zigzag clearing; adaptive uses concentric offsets. Enable finishing for a final wall pass."
+            text="Select a top face for concentric clearing. Outline only skips the face clear; clear over floor holes mills through drilled openings while still avoiding raised islands. Enable finishing for a final wall pass."
           />
         </div>
       )}
