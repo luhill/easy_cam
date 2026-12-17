@@ -12,7 +12,8 @@
     "test:spurs": "tsx src/lib/cornerSpurs.test.ts",
     "test:easycam-spurs": "tsx src/lib/easycamSpurs.test.ts",
     "test:spurtest-spurs": "tsx src/lib/spurTestSpurs.test.ts",
-    "test:outline-entry": "tsx src/lib/outlineEntry.test.ts"
+    "test:outline-entry": "tsx src/lib/outlineEntry.test.ts",
+    "test:outline-stepped": "tsx src/lib/outlineSteppedWall.test.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

@@ -178,6 +178,31 @@ export function offsetClosedLoop2D(
   return best;
 }
 
+function executeBooleanLoops2D(
+  clipType: ClipperLib.ClipType,
+  subjects: LoopPoint[][],
+  clips: LoopPoint[][],
+  z: number
+): LoopPoint[][] {
+  const clipper = new ClipperLib.Clipper();
+  for (const subject of subjects) {
+    if (subject.length < 3) continue;
+    clipper.AddPath(toClipperPath(subject), ClipperLib.PolyType.ptSubject, true);
+  }
+  for (const clip of clips) {
+    if (clip.length < 3) continue;
+    clipper.AddPath(toClipperPath(clip), ClipperLib.PolyType.ptClip, true);
+  }
+  const solution: ClipperLib.Path[] = [];
+  clipper.Execute(
+    clipType,
+    solution,
+    ClipperLib.PolyFillType.pftNonZero,
+    ClipperLib.PolyFillType.pftNonZero
+  );
+  return finalizeOffsetLoops(solution, z, 0);
+}
+
 /**
  * Boolean difference: subject minus clip holes (for pocket islands / bosses).
  * Returns all resulting contours (outers and hole rings).
@@ -189,21 +214,35 @@ export function differenceLoops2D(
 ): LoopPoint[][] {
   if (subject.length < 3) return [];
   if (holes.length === 0) return [subject.map((p) => ({ ...p }))];
+  return executeBooleanLoops2D(ClipperLib.ClipType.ctDifference, [subject], holes, z);
+}
 
-  const clipper = new ClipperLib.Clipper();
-  clipper.AddPath(toClipperPath(subject), ClipperLib.PolyType.ptSubject, true);
-  for (const hole of holes) {
-    if (hole.length < 3) continue;
-    clipper.AddPath(toClipperPath(hole), ClipperLib.PolyType.ptClip, true);
-  }
-  const solution: ClipperLib.Path[] = [];
-  clipper.Execute(
-    ClipperLib.ClipType.ctDifference,
-    solution,
-    ClipperLib.PolyFillType.pftNonZero,
-    ClipperLib.PolyFillType.pftNonZero
+/** Boolean union of closed XY loops — largest resulting contour first. */
+export function unionLoops2D(
+  loops: LoopPoint[][],
+  z = loops[0]?.[0]?.z ?? 0
+): LoopPoint[][] {
+  const usable = loops.filter((l) => l.length >= 3);
+  if (usable.length === 0) return [];
+  if (usable.length === 1) return [usable[0].map((p) => ({ ...p }))];
+  return executeBooleanLoops2D(
+    ClipperLib.ClipType.ctUnion,
+    [usable[0]],
+    usable.slice(1),
+    z
+  ).sort((a, b) => Math.abs(signedAreaLoop(b)) - Math.abs(signedAreaLoop(a)));
+}
+
+/** Boolean intersection of two closed XY loops — smallest resulting contour first. */
+export function intersectLoops2D(
+  a: LoopPoint[],
+  b: LoopPoint[],
+  z = a[0]?.z ?? 0
+): LoopPoint[][] {
+  if (a.length < 3 || b.length < 3) return [];
+  return executeBooleanLoops2D(ClipperLib.ClipType.ctIntersection, [a], [b], z).sort(
+    (x, y) => Math.abs(signedAreaLoop(x)) - Math.abs(signedAreaLoop(y))
   );
-  return finalizeOffsetLoops(solution, z, 0);
 }
 
 function signedAreaLoop(loop: LoopPoint[]): number {

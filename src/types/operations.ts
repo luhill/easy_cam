@@ -91,7 +91,11 @@ export interface HoleSelection {
   bottomZ?: number;
 }
 
-/** Closed vertical wall loop for outline — top rim defines offset path and Z extent. */
+/**
+ * Closed vertical wall loop for outline.
+ * `loop` is the full-depth silhouette (outermost for exterior, innermost for
+ * interior) so stepped walls do not gouge across Z.
+ */
 export interface EdgeLoopSelection {
   loop: LoopPoint[];
   faceIndices: number[];
