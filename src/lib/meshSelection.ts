@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import type { LoopPoint, OperationType, SelectionStrategy } from '../types/operations';
 import { loopArea2D, pointInPolygon2D, boundsFromGeometry, loopCentroid, distanceToLoop2D, resolveOutlineWallSideByNesting, resolveWallOutwardOffsetSign, signedLoopArea2D, type PartBounds } from './geometryProcessing';
+import { unionLoops2D, intersectLoops2D } from './polygonOffset';
 import {
   classifyRegionKind,
   effectiveOutlineLoop,
@@ -41,6 +42,11 @@ export interface EdgeLoopFeature {
   faceIndices: number[];
   topLoop: LoopPoint[];
   bottomLoop: LoopPoint[];
+  /**
+   * Safe full-depth silhouette: outermost envelope for exterior walls,
+   * innermost for interior voids — so stepped walls do not gouge.
+   */
+  profileLoop: LoopPoint[];
   topZ: number;
   bottomZ: number;
   /** +1 / −1 — offset away from selected wall faces */
@@ -313,6 +319,41 @@ function normalizeEdgeLoopWinding(
   if (wallSide === 'exterior' && !ccw) return [...loop].reverse();
   if (wallSide === 'interior' && ccw) return [...loop].reverse();
   return loop;
+}
+
+/**
+ * Full-depth outline silhouette from top/bottom rims of a vertical wall.
+ * Exterior → outermost (union); interior → innermost (intersection).
+ * Falls back to the larger/smaller rim when the boolean is empty.
+ */
+export function profileLoopForWallDepth(
+  topLoop: LoopPoint[],
+  bottomLoop: LoopPoint[],
+  wallSide: 'exterior' | 'interior'
+): LoopPoint[] {
+  const top = normalizeEdgeLoopWinding(topLoop, wallSide);
+  if (bottomLoop.length < 3) return top.map((p) => ({ ...p }));
+
+  const bottom = normalizeEdgeLoopWinding(bottomLoop, wallSide);
+  const topArea = Math.abs(signedLoopArea2D(top));
+  const bottomArea = Math.abs(signedLoopArea2D(bottom));
+  const z = top[0]?.z ?? bottom[0]?.z ?? 0;
+
+  if (wallSide === 'exterior') {
+    const united = unionLoops2D([top, bottom], z);
+    const outer = united[0];
+    if (outer && outer.length >= 3) {
+      return normalizeEdgeLoopWinding(outer, wallSide);
+    }
+    return bottomArea >= topArea ? bottom.map((p) => ({ ...p })) : top.map((p) => ({ ...p }));
+  }
+
+  const overlap = intersectLoops2D(top, bottom, z);
+  const inner = overlap[0];
+  if (inner && inner.length >= 3) {
+    return normalizeEdgeLoopWinding(inner, wallSide);
+  }
+  return bottomArea <= topArea ? bottom.map((p) => ({ ...p })) : top.map((p) => ({ ...p }));
 }
 
 function traceLoops(edges: Array<[THREE.Vector3, THREE.Vector3]>, epsilon: number): LoopPoint[][] {
@@ -674,8 +715,13 @@ export class MeshIndex {
         candidate.wallNormal.y
       );
       const normalizedLoop = normalizeEdgeLoopWinding(candidate.topLoop, wallSide);
-      const offsetSign = resolveWallOutwardOffsetSign(
+      const profileLoop = profileLoopForWallDepth(
         normalizedLoop,
+        candidate.bottomLoop,
+        wallSide
+      );
+      const offsetSign = resolveWallOutwardOffsetSign(
+        profileLoop,
         candidate.wallNormal.x,
         candidate.wallNormal.y,
         wallSide
@@ -686,6 +732,7 @@ export class MeshIndex {
         faceIndices: candidate.faceIndices,
         topLoop: normalizedLoop,
         bottomLoop: candidate.bottomLoop,
+        profileLoop,
         topZ: candidate.topZ,
         bottomZ: candidate.bottomZ,
         offsetSign,
@@ -1138,7 +1185,7 @@ export class MeshIndex {
 
       return {
         faceIndices: edgeLoop.faceIndices,
-        loops: [edgeLoop.topLoop],
+        loops: [edgeLoop.profileLoop],
         edgeLoopId: edgeLoop.id,
         topZ: edgeLoop.topZ,
         bottomZ: edgeLoop.bottomZ,

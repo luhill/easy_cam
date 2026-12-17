@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import ClipperLib from 'clipper-lib';
 import { mergeVertices } from 'three-stdlib';
 import type { LoopPoint, SelectedGeometry } from '../types/operations';
-import { offsetClosedLoop2D, CLIPPER_SCALE } from './polygonOffset';
+import { offsetClosedLoop2D, CLIPPER_SCALE, camArcToleranceMm } from './polygonOffset';
 
 export interface PartBounds {
   minX: number;
@@ -507,8 +507,7 @@ export function offsetLoop2DMinkowski(
   wallSide: OutlineWallSide = 'exterior'
 ): LoopPoint[] {
   const absOffset = Math.abs(offset);
-  const segTol = Math.max(maxSegmentLen, 0.08);
-  const arcTolMm = Math.min(0.025, Math.max(0.006, segTol * 0.08, absOffset * 0.015));
+  const arcTolMm = camArcToleranceMm(absOffset, maxSegmentLen);
 
   return offsetClosedLoop2D(loop, offset, {
     joinType: ClipperLib.JoinType.jtRound,

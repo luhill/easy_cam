@@ -9,6 +9,7 @@ import {
   offsetClosedLoop2D,
   cleanClosedOffsetLoop,
   CLIPPER_SCALE,
+  camArcToleranceMm,
 } from './polygonOffset';
 import {
   normalizeOutlineLoopWinding,
@@ -213,7 +214,7 @@ function offsetSpurGuideLoop(
   wallSide: OutlineWallSide
 ): LoopPoint[] {
   const absOffset = Math.abs(offset);
-  const arcTolMm = Math.min(0.025, Math.max(0.006, segLen * 0.08, absOffset * 0.015));
+  const arcTolMm = camArcToleranceMm(absOffset, segLen);
   const raw = offsetClosedLoop2D(loop, offset, {
     joinType: ClipperLib.JoinType.jtRound,
     miterLimit: 2.5,

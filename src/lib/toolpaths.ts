@@ -106,6 +106,8 @@ import {
 import {
   offsetClosedLoop2D,
   offsetClosedLoops2DAll,
+  camArcToleranceMm,
+  CLIPPER_SCALE,
   regionBoundaryLoops,
   differenceLoops2D,
   classifyRegionLoops2D,
@@ -2059,6 +2061,14 @@ function findPocketEntryPoint(
   return fallback;
 }
 
+/** Round-join Clipper options that preserve tool-radius clearance at acute tips. */
+function pocketOffsetOptions(keepout: number, densify: number) {
+  return {
+    maxSegmentLen: densify,
+    arcTolerance: camArcToleranceMm(keepout, densify) * CLIPPER_SCALE,
+  };
+}
+
 /**
  * Build the tool-centerline pocket region: outer inset by keepout, minus island
  * keepouts. Always boolean-difference so the outer ring cannot cut through bosses.
@@ -2069,14 +2079,13 @@ function pocketToolRegion(
   keepout: number,
   densify: number
 ): { region: RegionLoops2D; keepouts: LoopPoint[][] } {
-  const insetOuters = offsetClosedLoops2DAll(orientLoopCcw(outer), -keepout, {
-    maxSegmentLen: densify,
-  }).map(orientLoopCcw);
+  const offsetOpts = pocketOffsetOptions(keepout, densify);
+  const insetOuters = offsetClosedLoops2DAll(orientLoopCcw(outer), -keepout, offsetOpts).map(
+    orientLoopCcw
+  );
 
   const keepouts = islands
-    .map((island) =>
-      offsetClosedLoop2D(orientLoopCcw(island), keepout, { maxSegmentLen: densify })
-    )
+    .map((island) => offsetClosedLoop2D(orientLoopCcw(island), keepout, offsetOpts))
     .filter((l) => l.length >= 3)
     .map(orientLoopCcw);
 
@@ -3098,9 +3107,11 @@ function generatePocketPath(
   const densify = Math.max(stepover * 0.5, 0.5);
   const { keepouts: islands } = pocketToolRegion(outer, rawIslands, keepout, densify);
   // Largest inset component for link containment (never a tiny scrap).
-  const allInsets = offsetClosedLoops2DAll(orientLoopCcw(outer), -keepout, {
-    maxSegmentLen: densify,
-  });
+  const allInsets = offsetClosedLoops2DAll(
+    orientLoopCcw(outer),
+    -keepout,
+    pocketOffsetOptions(keepout, densify)
+  );
   const fullInset =
     allInsets.slice().sort((a, b) => Math.abs(signedLoopArea2D(b)) - Math.abs(signedLoopArea2D(a)))[0] ??
     [];
@@ -3220,7 +3231,11 @@ function generatePocketPath(
       if (rings.length === 0) return true;
       const finishOuter =
         region.outers[0] ??
-        offsetClosedLoop2D(orientLoopCcw(outer), -clearance, { maxSegmentLen: finishDensify });
+        offsetClosedLoop2D(
+          orientLoopCcw(outer),
+          -clearance,
+          pocketOffsetOptions(clearance, finishDensify)
+        );
       for (let p = 0; p < passes; p++) {
         if (
           !appendContourParallelFill(
